@@ -94,6 +94,9 @@
       activeDetail: null,
       readIds: new Set()
     },
+    rideChats: {},
+    activeChatRideId: null,
+    activeChatRole: 'rider',
     kyc: {
       status: 'not_submitted', // 'not_submitted' | 'pending' | 'approved' | 'rejected'
       submission: null,
@@ -804,12 +807,16 @@
     state.kyc = { status: 'not_submitted', submission: null, currentStep: 1, formData: {} };
     state.ratingState = { activeRide: null, selectedStars: 5, selectedTags: new Set(['Smooth & Safe Ride', 'Polite Driver']), chosenPaymentMethod: 'upi' };
     state.notifications = { items: [], filter: 'all', activeDetail: null, readIds: new Set() };
+    state.rideChats = {};
+    state.activeChatRideId = null;
+    if (typeof stopDriverActiveTripChatSync === 'function') stopDriverActiveTripChatSync();
 
     // 2. Stop any active real-time matching or driver polling
     if (window.db?.matching?.stopDriverPolling) window.db.matching.stopDriverPolling();
     if (window.db?.matching?.stopRiderPolling) window.db.matching.stopRiderPolling();
 
     // 3. Close all open modals & drawers
+    if (typeof closeRideChatModal === 'function') closeRideChatModal();
     closeProfileCompletionModal();
     closeDeleteAccountModal();
     closeLocationPreferencesModal();
@@ -3480,6 +3487,11 @@
             <a href="tel:${driver.phone || '+919494285249'}" class="w-10 h-10 rounded-full bg-emerald-600 hover:bg-emerald-500 text-white flex items-center justify-center shadow-lg transition flex-shrink-0">
               <i data-lucide="phone" class="w-4 h-4"></i>
             </a>
+            <button type="button" onclick="openRideChatModal('${req.id}', 'rider')" class="relative px-3 h-10 rounded-full bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-black text-xs flex items-center gap-1.5 shadow-lg transition flex-shrink-0 cursor-pointer active:scale-95">
+              <i data-lucide="message-circle" class="w-4 h-4"></i>
+              <span>Chat</span>
+              ${(state.rideChats?.[req.id]?.unread || 0) > 0 ? `<span class="absolute -top-1 -right-1 w-5 h-5 rounded-full bg-rose-500 text-white text-[10px] font-black flex items-center justify-center shadow">${state.rideChats[req.id].unread}</span>` : ''}
+            </button>
           </div>
 
           <div class="mt-4 pt-3 border-t border-white/10 flex items-center justify-between text-xs">
@@ -3581,6 +3593,9 @@
       showToast('🚀 Ride Started! Live GPS route tracking is active. Have a safe journey.', 'success');
     } else if (statusData.status === 'ride_completed' || statusData.status === 'completed') {
       const completedRide = { ...state.activeRiderRequest, ...statusData };
+      if (completedRide.id && typeof clearRideChatState === 'function') {
+        clearRideChatState(completedRide.id);
+      }
       state.activeRiderRequest = null;
       const card = document.getElementById('riderActiveCard');
       if (card) {
@@ -3627,6 +3642,9 @@
       riderSearchCountdownTimer = null;
     }
     if (state.activeRiderRequest) {
+      if (typeof clearRideChatState === 'function') {
+        clearRideChatState(state.activeRiderRequest.id);
+      }
       await window.db.matching.cancelRequest(state.activeRiderRequest.id);
       state.activeRiderRequest = null;
     }
@@ -4070,8 +4088,15 @@
                   }
                 }
               }
+            }).on('broadcast', { event: 'ride_chat_message' }, (msg) => {
+              if (msg.payload && typeof window.handleIncomingRideChatMessage === 'function') {
+                window.handleIncomingRideChatMessage(msg.payload);
+              }
             }).subscribe();
           } catch (e) {}
+        }
+        if (typeof startDriverActiveTripChatSync === 'function') {
+          startDriverActiveTripChatSync();
         }
 
         // Persist to user ride activity history as driver
@@ -4216,11 +4241,18 @@
                       <p class="text-slate-300 text-[11px]">${trip.riderPhone || 'No phone'}</p>
                     </div>
                   </div>
-                  ${trip.riderPhone ? `
-                    <a href="tel:${trip.riderPhone}" class="w-9 h-9 rounded-full bg-cyan-600 hover:bg-cyan-500 text-white flex items-center justify-center shadow-lg transition active:scale-95">
-                      <i data-lucide="phone" class="w-4 h-4"></i>
-                    </a>
-                  ` : ''}
+                  <div class="flex items-center gap-2 flex-shrink-0">
+                    ${trip.riderPhone ? `
+                      <a href="tel:${trip.riderPhone}" class="w-9 h-9 rounded-full bg-cyan-600 hover:bg-cyan-500 text-white flex items-center justify-center shadow-lg transition active:scale-95">
+                        <i data-lucide="phone" class="w-4 h-4"></i>
+                      </a>
+                    ` : ''}
+                    <button type="button" onclick="openRideChatModal('${trip.id}', 'driver')" class="relative px-3 h-9 rounded-full bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-black text-[11px] flex items-center gap-1.5 shadow-lg transition cursor-pointer active:scale-95">
+                      <i data-lucide="message-circle" class="w-3.5 h-3.5"></i>
+                      <span>Chat</span>
+                      ${(state.rideChats?.[trip.id]?.unread || 0) > 0 ? `<span class="absolute -top-1 -right-1 w-5 h-5 rounded-full bg-rose-500 text-white text-[10px] font-black flex items-center justify-center shadow">${state.rideChats[trip.id].unread}</span>` : ''}
+                    </button>
+                  </div>
                 </div>
 
                 <div class="space-y-1 text-xs text-slate-200 bg-black/20 p-2.5 rounded-xl border border-white/5">
@@ -4617,8 +4649,14 @@
       }
 
       // 3. Remove completed passenger from active driver trips & update driver reliability stats
+      if (typeof clearRideChatState === 'function') {
+        clearRideChatState(trip.id);
+      }
       state.activeDriverTrips = (state.activeDriverTrips || []).filter(t => t.id !== trip.id);
       state.activeDriverTrip = state.activeDriverTrips[0] || null;
+      if (state.activeDriverTrips.length === 0 && typeof stopDriverActiveTripChatSync === 'function') {
+        stopDriverActiveTripChatSync();
+      }
       currentTargetCompleteRideId = null;
 
       if (state.currentUser) {
@@ -10345,6 +10383,309 @@
 
     updateNotificationBadge();
     renderNotifications();
+  };
+
+  // =========================================================================
+  // TEMPORARY IN-RIDE CHAT (COMMUTER <-> DRIVER COORDINATION WITH MODERATION)
+  // =========================================================================
+  let driverChatSyncTimer = null;
+
+  function ensureRideChatBucket(rideId) {
+    if (!state.rideChats) state.rideChats = {};
+    if (!state.rideChats[rideId]) {
+      state.rideChats[rideId] = { messages: [], unread: 0 };
+    }
+    return state.rideChats[rideId];
+  }
+
+  function clearRideChatState(rideId) {
+    if (rideId && state.rideChats) {
+      delete state.rideChats[rideId];
+    }
+    if (state.activeChatRideId === rideId) {
+      closeRideChatModal();
+    }
+  }
+
+  function startDriverActiveTripChatSync() {
+    if (driverChatSyncTimer) return;
+    driverChatSyncTimer = setInterval(async () => {
+      const trips = state.activeDriverTrips || [];
+      if (trips.length === 0) {
+        stopDriverActiveTripChatSync();
+        return;
+      }
+      if (!window.db?.matching?.fetchRideChatMessages) return;
+      for (const t of trips) {
+        try {
+          const msgs = await window.db.matching.fetchRideChatMessages(t.id);
+          if (Array.isArray(msgs) && msgs.length > 0) {
+            syncRideChatMessages(t.id, msgs);
+          }
+        } catch (e) {}
+      }
+    }, 2200);
+  }
+
+  function stopDriverActiveTripChatSync() {
+    if (driverChatSyncTimer) {
+      clearInterval(driverChatSyncTimer);
+      driverChatSyncTimer = null;
+    }
+  }
+
+  function renderRideChatMessages() {
+    const listEl = document.getElementById('rideChatMessagesList');
+    if (!listEl || !state.activeChatRideId) return;
+
+    const bucket = ensureRideChatBucket(state.activeChatRideId);
+    const msgs = bucket.messages || [];
+    const myRole = state.activeChatRole === 'driver' ? 'driver' : 'rider';
+
+    if (msgs.length === 0) {
+      listEl.innerHTML = `
+        <div class="text-center py-8 px-4 space-y-1.5">
+          <p class="text-xs font-bold text-slate-500">Temporary Trip Chat Ready</p>
+          <p class="text-[11px] text-slate-400">Share pickup landmarks or arrival updates. Messages auto-clear when the ride ends.</p>
+        </div>
+      `;
+      return;
+    }
+
+    listEl.innerHTML = msgs.map((m) => {
+      const isMine = m.senderRole === myRole;
+      const tStr = m.timestamp ? new Date(m.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '';
+      return `
+        <div class="flex ${isMine ? 'justify-end' : 'justify-start'}">
+          <div class="max-w-[82%] rounded-2xl px-3.5 py-2 shadow-xs ${isMine ? 'bg-blue-600 text-white rounded-br-sm' : 'bg-white border border-slate-200 text-slate-800 rounded-bl-sm'}">
+            <div class="flex items-center justify-between gap-2 mb-0.5">
+              <span class="text-[9px] font-black uppercase tracking-wider ${isMine ? 'text-blue-100' : 'text-slate-400'}">${isMine ? 'You' : escapeHtml(m.senderName || (m.senderRole === 'driver' ? 'Driver' : 'Commuter'))}</span>
+              <span class="text-[9px] ${isMine ? 'text-blue-200' : 'text-slate-400'}">${tStr}</span>
+            </div>
+            <p class="text-xs leading-relaxed break-words">${escapeHtml(m.text || '')}</p>
+            ${m.moderated ? `<span class="block mt-0.5 text-[9px] italic ${isMine ? 'text-amber-200' : 'text-amber-600'}">Filtered by safety moderation</span>` : ''}
+          </div>
+        </div>
+      `;
+    }).join('');
+
+    listEl.scrollTop = listEl.scrollHeight;
+  }
+
+  window.openRideChatModal = async function (rideId, role = 'rider') {
+    const targetId = rideId || state.activeRiderRequest?.id || state.activeDriverTrip?.id;
+    if (!targetId) return;
+
+    state.activeChatRideId = targetId;
+    state.activeChatRole = role === 'driver' ? 'driver' : 'rider';
+
+    const bucket = ensureRideChatBucket(targetId);
+    bucket.unread = 0;
+
+    // Resolve partner display name & route
+    let partnerName = role === 'driver' ? 'Commuter' : 'Verified Driver';
+    let routeText = 'Temporary chat • Auto-clears after ride';
+    if (role === 'driver') {
+      const trip = (state.activeDriverTrips || []).find(t => t.id === targetId) || state.activeDriverTrip;
+      if (trip) {
+        partnerName = `${trip.riderName || 'Commuter'} (Commuter)`;
+        routeText = `${trip.pickup || 'Pickup'} ➔ ${trip.drop || trip.drop_location || 'Drop'}`;
+      }
+      renderDriverActiveTripCard();
+    } else if (state.activeRiderRequest) {
+      partnerName = `${state.activeRiderRequest.driver?.name || 'Verified Driver'} (Driver)`;
+      routeText = `${state.activeRiderRequest.pickup || 'Pickup'} ➔ ${state.activeRiderRequest.drop || 'Drop'}`;
+      renderRiderActiveHUD(state.activeRiderRequest);
+    }
+
+    const titleEl = document.getElementById('rideChatPartnerName');
+    const subEl = document.getElementById('rideChatSubtitle');
+    if (titleEl) titleEl.textContent = partnerName;
+    if (subEl) subEl.textContent = routeText;
+
+    const quickContainer = document.getElementById('rideChatQuickReplies');
+    if (quickContainer) {
+      const chips = role === 'driver'
+        ? ['On my way!', 'Reached pickup point', 'Waiting near landmark', 'Please share PIN on arrival']
+        : ["I'm at the pickup point", 'Wearing a blue/dark top', 'Running 2 mins late', 'Please call on arrival'];
+      quickContainer.innerHTML = chips.map(txt =>
+        `<button type="button" onclick="sendQuickRideChat(${JSON.stringify(txt).replace(/"/g, '&quot;')})" class="px-2.5 py-1 rounded-full bg-slate-100 hover:bg-blue-50 hover:text-blue-700 border border-slate-200 text-[11px] font-bold text-slate-700 whitespace-nowrap transition cursor-pointer">${escapeHtml(txt)}</button>`
+      ).join('');
+    }
+
+    const modal = document.getElementById('rideChatModal');
+    if (modal) modal.classList.remove('hidden');
+    if (window.lucide) lucide.createIcons();
+    renderRideChatMessages();
+
+    setTimeout(() => document.getElementById('rideChatInput')?.focus(), 150);
+
+    if (window.db?.matching?.fetchRideChatMessages) {
+      const serverMsgs = await window.db.matching.fetchRideChatMessages(targetId);
+      if (Array.isArray(serverMsgs) && serverMsgs.length > 0) {
+        syncRideChatMessages(targetId, serverMsgs);
+      }
+    }
+  };
+
+  window.closeRideChatModal = function () {
+    state.activeChatRideId = null;
+    const modal = document.getElementById('rideChatModal');
+    if (modal) modal.classList.add('hidden');
+  };
+
+  window.sendQuickRideChat = async function (text) {
+    const input = document.getElementById('rideChatInput');
+    if (input) input.value = text;
+    await sendRideChatText(text);
+  };
+
+  window.handleSendRideChatMessage = async function (e) {
+    if (e) e.preventDefault();
+    const input = document.getElementById('rideChatInput');
+    const text = (input?.value || '').trim();
+    if (!text) return;
+    await sendRideChatText(text);
+  };
+
+  async function sendRideChatText(rawText) {
+    const rideId = state.activeChatRideId;
+    if (!rideId) return;
+
+    const input = document.getElementById('rideChatInput');
+    const modResult = window.db?.matching?.moderateChatText
+      ? window.db.matching.moderateChatText(rawText)
+      : { text: String(rawText).trim().slice(0, 250), moderated: false };
+
+    if (!modResult.text) return;
+    if (input) input.value = '';
+
+    const role = state.activeChatRole === 'driver' ? 'driver' : 'rider';
+    const localMsg = {
+      id: 'chat_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7),
+      rideId,
+      senderRole: role,
+      senderId: String(state.currentUser?.id || ''),
+      senderName: state.currentUser?.name || (role === 'driver' ? 'Driver' : 'Commuter'),
+      text: modResult.text,
+      moderated: modResult.moderated,
+      timestamp: new Date().toISOString()
+    };
+
+    const bucket = ensureRideChatBucket(rideId);
+    if (!bucket.messages.some(m => m.id === localMsg.id)) {
+      bucket.messages.push(localMsg);
+      bucket.messages = bucket.messages.slice(-40);
+    }
+    renderRideChatMessages();
+
+    if (modResult.moderated) {
+      showToast('Message filtered by safety moderation.', 'warning');
+    }
+
+    if (window.db?.matching?.sendRideChatMessage) {
+      await window.db.matching.sendRideChatMessage(rideId, localMsg);
+    }
+  }
+
+  window.handleIncomingRideChatMessage = function (msg) {
+    if (!msg || !msg.rideId || !msg.id) return;
+    const isRiderMatch = state.activeRiderRequest && state.activeRiderRequest.id === msg.rideId;
+    const isDriverMatch = Array.isArray(state.activeDriverTrips) && state.activeDriverTrips.some(t => t.id === msg.rideId);
+    if (!isRiderMatch && !isDriverMatch) return;
+
+    const myRole = isDriverMatch && !isRiderMatch ? 'driver' : (state.activeChatRideId === msg.rideId ? state.activeChatRole : (isRiderMatch ? 'rider' : 'driver'));
+    const bucket = ensureRideChatBucket(msg.rideId);
+    if (bucket.messages.some(m => m.id === msg.id)) return;
+
+    bucket.messages.push(msg);
+    bucket.messages = bucket.messages.slice(-40);
+
+    const modalOpenForRide = state.activeChatRideId === msg.rideId && !document.getElementById('rideChatModal')?.classList.contains('hidden');
+    if (modalOpenForRide) {
+      bucket.unread = 0;
+      renderRideChatMessages();
+    } else if (msg.senderRole !== myRole) {
+      bucket.unread = (bucket.unread || 0) + 1;
+      if (typeof playNotificationSound === 'function') playNotificationSound();
+      showToast(`💬 ${msg.senderName || 'Trip Partner'}: ${String(msg.text || '').slice(0, 60)}`, 'info');
+      if (isRiderMatch && state.activeRiderRequest) renderRiderActiveHUD(state.activeRiderRequest);
+      if (isDriverMatch) renderDriverActiveTripCard();
+    }
+  };
+
+  window.syncRideChatMessages = function (rideId, serverMessages) {
+    if (!rideId || !Array.isArray(serverMessages) || serverMessages.length === 0) return;
+    const bucket = ensureRideChatBucket(rideId);
+    let addedIncoming = false;
+
+    const isRiderMatch = state.activeRiderRequest && state.activeRiderRequest.id === rideId;
+    const isDriverMatch = Array.isArray(state.activeDriverTrips) && state.activeDriverTrips.some(t => t.id === rideId);
+    const myRole = isDriverMatch && !isRiderMatch ? 'driver' : 'rider';
+    const modalOpenForRide = state.activeChatRideId === rideId && !document.getElementById('rideChatModal')?.classList.contains('hidden');
+
+    for (const msg of serverMessages) {
+      if (msg && msg.id && !bucket.messages.some(m => m.id === msg.id)) {
+        bucket.messages.push(msg);
+        if (!modalOpenForRide && msg.senderRole !== myRole) {
+          bucket.unread = (bucket.unread || 0) + 1;
+          addedIncoming = true;
+        }
+      }
+    }
+    bucket.messages = bucket.messages.slice(-40);
+
+    if (modalOpenForRide) {
+      bucket.unread = 0;
+      renderRideChatMessages();
+    } else if (addedIncoming) {
+      if (isRiderMatch && state.activeRiderRequest) renderRiderActiveHUD(state.activeRiderRequest);
+      if (isDriverMatch) renderDriverActiveTripCard();
+    }
+  };
+
+  window.reportActiveRideChat = async function () {
+    const rideId = state.activeChatRideId;
+    if (!rideId) return;
+    const reason = window.prompt('Report inappropriate message or safety concern in this trip chat (optional details):');
+    if (reason === null) return;
+
+    const role = state.activeChatRole === 'driver' ? 'driver' : 'rider';
+    let targetUserId = '';
+    let driverName = '';
+    let passengerName = '';
+    if (role === 'rider' && state.activeRiderRequest) {
+      targetUserId = state.activeRiderRequest.driver?.id || '';
+      driverName = state.activeRiderRequest.driver?.name || 'Driver';
+      passengerName = state.currentUser?.name || 'Commuter';
+    } else {
+      const trip = (state.activeDriverTrips || []).find(t => t.id === rideId) || state.activeDriverTrip;
+      targetUserId = trip?.riderId || '';
+      passengerName = trip?.riderName || 'Commuter';
+      driverName = state.currentUser?.name || 'Driver';
+    }
+
+    if (window.db?.feedbacks?.submitFeedback) {
+      try {
+        await window.db.feedbacks.submitFeedback({
+          rideId,
+          targetUserId,
+          targetUserRole: role === 'rider' ? 'driver' : 'rider',
+          driverId: role === 'rider' ? targetUserId : (state.currentUser?.id || ''),
+          driverName,
+          riderId: role === 'driver' ? targetUserId : (state.currentUser?.id || ''),
+          passengerName,
+          reviewerId: state.currentUser?.id || '',
+          reviewerRole: role,
+          rating: 1,
+          isSafetyAlert: true,
+          feedbackText: reason.trim() || 'Inappropriate message reported in temporary trip chat.',
+          safetyTags: ['Chat Abuse / Safety Report']
+        });
+      } catch (e) {}
+    }
+
+    showToast('🛡️ Chat report submitted to Routemate Safety Team for review.', 'warning');
   };
 
   // =========================================================================
