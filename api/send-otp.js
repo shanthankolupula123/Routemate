@@ -219,6 +219,24 @@ module.exports = async (req, res) => {
       targetType = 'phone';
     }
 
+    // Reusable non-expiring test login for Google Play Console App Review
+    const reviewEmail = String(process.env.PLAY_REVIEW_EMAIL || 'playreview@routemate.pro').trim().toLowerCase();
+    const reviewOtp = String(process.env.PLAY_REVIEW_OTP || '482910').replace(/\D/g, '').trim();
+    if (targetType === 'email' && reviewEmail && reviewOtp && cleanTarget === reviewEmail) {
+      const expiresAt = Date.now() + 24 * 60 * 60 * 1000;
+      const otpToken = signOtp(cleanTarget, reviewOtp, expiresAt);
+      return res.status(200).json({
+        success: true,
+        status: 'sent',
+        provider: 'review-demo',
+        type: 'email',
+        to: cleanTarget,
+        otpToken: otpToken,
+        expiresAt: expiresAt,
+        message: 'Verification code ready for Google Play review account.'
+      });
+    }
+
     // Generate secure 6-digit OTP and HMAC signature
     const otpCode = Math.floor(100000 + Math.random() * 900000).toString();
     const expiresAt = Date.now() + 10 * 60 * 1000; // 10 minutes validity

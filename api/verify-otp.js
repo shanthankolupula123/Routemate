@@ -68,6 +68,95 @@ module.exports = async (req, res) => {
       return res.status(400).json({ success: false, error: 'Please enter all 6 digits of the verification code.' });
     }
 
+    // Reusable non-expiring verification for Google Play Console App Review account
+    const reviewEmail = String(process.env.PLAY_REVIEW_EMAIL || 'playreview@routemate.pro').trim().toLowerCase();
+    const reviewOtp = String(process.env.PLAY_REVIEW_OTP || '482910').replace(/\D/g, '').trim();
+    if (reviewEmail && reviewOtp && cleanIdentifier === reviewEmail && cleanCode === reviewOtp) {
+      const supabaseUrl = process.env.SUPABASE_URL || 'https://hjieeilzfbvubkhmlmdg.supabase.co';
+      const supabaseKey = process.env.SUPABASE_ANON_KEY || 'sb_publishable_FD8-opedLq151SNuBbWp9g_bLI5hB_a';
+      const defaultReviewName = (body && body.name) || 'Routemate Reviewer';
+      const defaultReviewPhone = (body && body.phone) || '+91 98480 00001';
+      let reviewUserId = '701a9c00-0000-4000-8000-000000482910';
+      let reviewRating = 5.0;
+      let reviewName = defaultReviewName;
+      let reviewPhone = defaultReviewPhone;
+
+      try {
+        const lookupRes = await fetch(
+          `${supabaseUrl}/rest/v1/profiles?or=(role.ilike.*${encodeURIComponent(cleanIdentifier)}*,phone.eq.${encodeURIComponent(cleanIdentifier)})&select=id,name,phone,rating,role&limit=1`,
+          {
+            headers: {
+              'apikey': supabaseKey,
+              'Authorization': `Bearer ${supabaseKey}`
+            }
+          }
+        );
+        const existingRows = lookupRes.ok ? await lookupRes.json().catch(() => []) : [];
+        if (Array.isArray(existingRows) && existingRows.length > 0 && existingRows[0].id) {
+          reviewUserId = existingRows[0].id;
+          reviewRating = Number(existingRows[0].rating) || 5.0;
+          if (existingRows[0].name && existingRows[0].name !== 'User' && !existingRows[0].name.includes('@')) {
+            reviewName = existingRows[0].name;
+          }
+          if (existingRows[0].phone && !existingRows[0].phone.includes('@') && existingRows[0].phone.replace(/\D/g, '').length >= 10) {
+            reviewPhone = existingRows[0].phone;
+          }
+        } else {
+          const metaRole = JSON.stringify({
+            role: 'Daily Commuter',
+            email: cleanIdentifier,
+            phone: defaultReviewPhone,
+            gender: (body && body.gender) || 'Prefer not to say',
+            dob: (body && body.dob) || '1995-01-01',
+            kyc_status: 'not_submitted',
+            wallet_balance: 0,
+            wallet_transactions: [],
+            vehicles: []
+          });
+          const createRes = await fetch(`${supabaseUrl}/rest/v1/profiles`, {
+            method: 'POST',
+            headers: {
+              'apikey': supabaseKey,
+              'Authorization': `Bearer ${supabaseKey}`,
+              'Content-Type': 'application/json',
+              'Prefer': 'return=representation'
+            },
+            body: JSON.stringify({
+              name: defaultReviewName,
+              phone: defaultReviewPhone,
+              role: metaRole,
+              is_verified: true
+            })
+          });
+          const createdRows = createRes.ok ? await createRes.json().catch(() => []) : [];
+          if (Array.isArray(createdRows) && createdRows.length > 0 && createdRows[0].id) {
+            reviewUserId = createdRows[0].id;
+          }
+        }
+      } catch (reviewDbErr) {
+        console.warn('[Verify] Play reviewer profile sync notice:', reviewDbErr.message);
+      }
+
+      return res.status(200).json({
+        success: true,
+        verified: true,
+        status: 'approved',
+        user: {
+          id: reviewUserId,
+          email: cleanIdentifier,
+          name: reviewName,
+          role: 'commuter',
+          phone: reviewPhone,
+          gender: (body && body.gender) || 'Prefer not to say',
+          dob: (body && body.dob) || '1995-01-01',
+          rating: reviewRating,
+          avatar: null
+        },
+        to: cleanIdentifier,
+        dateUpdated: new Date().toISOString()
+      });
+    }
+
     let isVerified = false;
     let isExpired = false;
 
