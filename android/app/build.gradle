@@ -1,5 +1,11 @@
 apply plugin: 'com.android.application'
 
+def keystorePropertiesFile = rootProject.file("keystore.properties")
+def keystoreProperties = new Properties()
+if (keystorePropertiesFile.exists()) {
+    keystoreProperties.load(new FileInputStream(keystorePropertiesFile))
+}
+
 android {
     namespace = "com.routemate.app"
     compileSdk = rootProject.ext.compileSdkVersion
@@ -22,10 +28,13 @@ android {
             v2SigningEnabled true
         }
         release {
-            storeFile file('routemate-release-key.jks')
-            storePassword 'routemate@2026'
-            keyAlias 'routemate'
-            keyPassword 'routemate@2026'
+            def ksPath = System.getenv("ROUTEMATE_KEYSTORE_PATH") ?: keystoreProperties.getProperty("storeFile")
+            if (ksPath) {
+                storeFile file(ksPath)
+                storePassword System.getenv("ROUTEMATE_KEYSTORE_PASSWORD") ?: keystoreProperties.getProperty("storePassword")
+                keyAlias System.getenv("ROUTEMATE_KEY_ALIAS") ?: keystoreProperties.getProperty("keyAlias")
+                keyPassword System.getenv("ROUTEMATE_KEY_PASSWORD") ?: keystoreProperties.getProperty("keyPassword")
+            }
             v1SigningEnabled true
             v2SigningEnabled true
         }
