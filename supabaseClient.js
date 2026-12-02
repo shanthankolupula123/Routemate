@@ -1850,6 +1850,9 @@
                   let notes = {};
                   try { notes = JSON.parse(payload.new.notes || '{}'); } catch(e){}
                   const currentStatus = notes.status || (payload.new.status === 'completed' ? 'ride_completed' : 'driver_accepted');
+                  if (Array.isArray(notes.chatMessages) && typeof window.syncRideChatMessages === 'function') {
+                    window.syncRideChatMessages(requestId, notes.chatMessages);
+                  }
                   handleStatusPayload({
                     status: currentStatus,
                     driver: notes.driver,
@@ -1892,6 +1895,15 @@
                 }
               }
             )
+            .on(
+              'broadcast',
+              { event: 'ride_chat_message' },
+              (msg) => {
+                if (msg.payload && typeof window.handleIncomingRideChatMessage === 'function') {
+                  window.handleIncomingRideChatMessage(msg.payload);
+                }
+              }
+            )
             .subscribe();
         } catch(e) {
           console.warn('Realtime rider channel error:', e);
@@ -1907,6 +1919,9 @@
             try { notes = JSON.parse(row.notes || '{}'); } catch (e) {}
 
             const status = notes.status || (row.status === 'completed' ? 'ride_completed' : 'searching');
+            if (Array.isArray(notes.chatMessages) && typeof window.syncRideChatMessages === 'function') {
+              window.syncRideChatMessages(requestId, notes.chatMessages);
+            }
             if (status === 'driver_accepted' || status === 'ride_started' || status === 'ride_completed' || row.status === 'completed') {
               handleStatusPayload({
                 status: status === 'completed' ? 'ride_completed' : status,
@@ -2573,9 +2588,98 @@
         method: 'PATCH',
         body: {
           status: 'cancelled',
-          notes: JSON.stringify({ isRequest: true, status: 'cancelled', cancelledAt: new Date().toISOString() })
+          notes: JSON.stringify({ isRequest: true, status: 'cancelled', chatMessages: [], cancelledAt: new Date().toISOString() })
         }
       });
+    },
+
+    /**
+     * Automated profanity & spam moderation for temporary in-ride chat
+     */
+    moderateChatText(rawText) {
+      const cleaned = String(rawText || '').replace(/[\r\n]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 250);
+      if (!cleaned) return { text: '', moderated: false };
+      const badWordsRegex = /\b(fuck|shit|bitch|asshole|bastard|dick|cunt|slut|whore|scam|fraud|idiot|stupid|kill|threat)\w*\b/gi;
+      let moderated = false;
+      const filtered = cleaned.replace(badWordsRegex, (m) => {
+        moderated = true;
+        return '*'.repeat(Math.min(m.length, 5));
+      });
+      return { text: filtered, moderated };
+    },
+
+    /**
+     * Send a temporary in-ride chat message between Rider and Driver
+     */
+    async sendRideChatMessage(requestId, msgData = {}) {
+      if (!requestId) return { success: false, error: 'Missing ride ID' };
+      const { text: safeText, moderated } = this.moderateChatText(msgData.text);
+      if (!safeText) return { success: false, error: 'Message cannot be empty.' };
+
+      const msgObj = {
+        id: msgData.id || ('chat_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7)),
+        rideId: requestId,
+        senderRole: msgData.senderRole === 'driver' ? 'driver' : 'rider',
+        senderId: String(msgData.senderId || ''),
+        senderName: String(msgData.senderName || (msgData.senderRole === 'driver' ? 'Driver' : 'Commuter')).slice(0, 60),
+        text: safeText,
+        moderated,
+        timestamp: msgData.timestamp || new Date().toISOString()
+      };
+
+      const client = getSupabase();
+      if (client) {
+        try {
+          const ch = client.channel(`rider-ride-${requestId}`);
+          ch.send({
+            type: 'broadcast',
+            event: 'ride_chat_message',
+            payload: msgObj
+          });
+        } catch (e) {}
+      }
+
+      try {
+        const fetchResp = await supabaseRest(`rides?vehicle_number=eq.${encodeURIComponent(requestId)}&select=id,notes&limit=1`);
+        if (fetchResp.ok && Array.isArray(fetchResp.data) && fetchResp.data[0]) {
+          let existingNotes = {};
+          const rawNotes = fetchResp.data[0].notes;
+          if (typeof rawNotes === 'string') {
+            try { existingNotes = JSON.parse(rawNotes || '{}'); } catch (e) {}
+          } else if (rawNotes && typeof rawNotes === 'object') {
+            existingNotes = rawNotes;
+          }
+          const prevList = Array.isArray(existingNotes.chatMessages) ? existingNotes.chatMessages : [];
+          if (!prevList.some(m => m.id === msgObj.id)) {
+            const nextList = [...prevList, msgObj].slice(-40);
+            const mergedNotes = { ...existingNotes, chatMessages: nextList };
+            await supabaseRest(`rides?vehicle_number=eq.${encodeURIComponent(requestId)}`, {
+              method: 'PATCH',
+              body: { notes: JSON.stringify(mergedNotes) }
+            });
+          }
+        }
+      } catch (e) {
+        console.warn('Ride chat persistence notice:', e.message);
+      }
+
+      return { success: true, message: msgObj };
+    },
+
+    /**
+     * Fetch temporary in-ride chat messages for an active ride
+     */
+    async fetchRideChatMessages(requestId) {
+      if (!requestId) return [];
+      try {
+        const fetchResp = await supabaseRest(`rides?vehicle_number=eq.${encodeURIComponent(requestId)}&select=notes&limit=1`);
+        if (fetchResp.ok && Array.isArray(fetchResp.data) && fetchResp.data[0]) {
+          const rawNotes = fetchResp.data[0].notes;
+          const notes = typeof rawNotes === 'string' ? JSON.parse(rawNotes || '{}') : (rawNotes || {});
+          return Array.isArray(notes.chatMessages) ? notes.chatMessages : [];
+        }
+      } catch (e) {}
+      return [];
     },
 
     async startRide(requestId) {
@@ -2715,7 +2819,8 @@
         commission_amount: completedData.commission_amount !== undefined ? completedData.commission_amount : (completedData.commissionDeducted !== undefined ? completedData.commissionDeducted : existingNotes.commission_amount),
         driver_payout: completedData.driver_payout !== undefined ? completedData.driver_payout : (completedData.driverPayout !== undefined ? completedData.driverPayout : existingNotes.driver_payout),
         commissionSlab: completedData.commissionSlab || existingNotes.commissionSlab || 'standard',
-        vehicleNumber: completedData.vehicleNumber || existingNotes.vehicleNumber || existingRow?.vehicle_number || ''
+        vehicleNumber: completedData.vehicleNumber || existingNotes.vehicleNumber || existingRow?.vehicle_number || '',
+        chatMessages: []
       };
 
       const patchBody = {
