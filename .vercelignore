@@ -2,6 +2,9 @@
 .env.local
 .env.*.local
 android/
+playstore-screenshots/
+playstore-feature-graphic.png
+playstore-icon.png
 *.apk
 *.aab
 *.bat
