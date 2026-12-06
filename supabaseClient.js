@@ -1142,6 +1142,7 @@
               submission: data.submission || null,
               wallet: data.wallet || null,
               vehicles: data.vehicles || [],
+              notifications: data.notifications || [],
               upi: data.upi || null
             };
           }
@@ -1229,6 +1230,11 @@
      * Get All KYC submissions for Super Admin review
      */
     async getAllKycSubmissions(adminEmail = null) {
+      const bundle = await this.getApprovalQueue(adminEmail);
+      return bundle.submissions || [];
+    },
+
+    async getApprovalQueue(adminEmail = null) {
       const email = adminEmail || 'shanthankolupula123@gmail.com';
       const apiBase = (typeof window !== 'undefined' && window.location && window.location.origin)
         ? window.location.origin
@@ -1240,11 +1246,14 @@
           'x-admin-email': email
         }
       });
-      if (resp.ok) {
-        const data = await resp.json();
-        if (data && data.success) return data.submissions || [];
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok || !data.success) {
+        throw new Error(data.error || 'Unauthorized or failed to load approval queue.');
       }
-      return [];
+      return {
+        submissions: data.submissions || [],
+        approvalQueue: data.approvalQueue || []
+      };
     },
 
     /**
@@ -1283,6 +1292,7 @@
           id: targetId,
           userId: targetId,
           user_id: targetId,
+          email: targetIdOrPayload?.email || targetIdOrPayload?.driverEmail || null,
           status,
           rejectionReason,
           rejection_reason: rejectionReason,
@@ -1320,8 +1330,10 @@
           vehicle_name: payload.vehicleName,
           vehicle_color: payload.vehicleColor,
           vehicle_chassis: payload.vehicleChassis,
+          resubmit_vehicle_id: payload.resubmitVehicleId || payload.vehicleId || null,
           car_seat_capacity: payload.carSeatCapacity || payload.car_seat_capacity,
           rc_photo: payload.rcPhoto,
+          insurance_photo: payload.insurancePhoto || payload.insurance_photo || null,
           dl_photo: payload.dlPhoto
         })
       });
@@ -1336,7 +1348,7 @@
     /**
      * Switch active driving vehicle
      */
-    async switchDriverVehicle(userId, vehicleId) {
+    async switchDriverVehicle(userId, vehicleId, email = null) {
       const apiBase = (typeof window !== 'undefined' && window.location && window.location.origin)
         ? window.location.origin
         : 'https://www.routemate.pro';
@@ -1347,7 +1359,8 @@
         body: JSON.stringify({
           action: 'switch_vehicle',
           user_id: userId,
-          vehicle_id: vehicleId
+          vehicle_id: vehicleId,
+          email
         })
       });
 
@@ -1397,6 +1410,7 @@
           admin_email: adminEmail,
           user_id: userId,
           userId: userId,
+          email: payload?.email || payload?.driverEmail || null,
           vehicle_id: vehicleId,
           vehicleId: vehicleId,
           status,
@@ -2488,6 +2502,16 @@
       console.log('⚡ [ROUTEMATE DRIVER] Accepting ride:', requestId, 'dbId:', optionalDbId);
       const isUUID = (str) => /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(str || ''));
 
+      // Check client-passed driver KYC & vehicle approval metadata (authoritative server check also runs on backend)
+      const drvKycStatus = String(driverUser?.kyc_status || '').toLowerCase();
+      if (drvKycStatus && drvKycStatus !== 'approved') {
+        return {
+          success: false,
+          kycBlocked: true,
+          message: 'Your Driver KYC must be approved by Admin before accepting rides.'
+        };
+      }
+
       // Dynamically resolve driver's registered UPI ID from driver profile
       let resolvedUpiId = driverUser.upi_id || driverUser.upiId || driverUser.upi?.id || '';
       let resolvedUpiQr = driverUser.upi_qr || driverUser.upiQr || driverUser.upi?.qr || '';
@@ -2571,6 +2595,13 @@
             })
           });
           const apiData = await apiRes.json().catch(() => ({}));
+          if (apiRes.status === 403 || apiData.kycBlocked) {
+            return {
+              success: false,
+              kycBlocked: true,
+              message: apiData.error || apiData.message || 'Driver KYC and selected vehicle must both be approved by Admin before accepting rides.'
+            };
+          }
           if (apiData.success && apiData.row) {
             existingRow = apiData.row;
             return {
@@ -2679,6 +2710,9 @@
             if (rpcRes.data.cancelled) {
               return { success: false, cancelled: true, message: rpcRes.data.message };
             }
+            if (rpcRes.data.kycBlocked) {
+              return { success: false, kycBlocked: true, message: rpcRes.data.message };
+            }
             if (rpcRes.data.success) {
               patchSuccess = true;
               finalRow = { ...existingRow, ...patchBody, notes: mergedNotes };
@@ -2736,6 +2770,13 @@
             })
           });
           const apiData = await apiRes.json().catch(() => ({}));
+          if (apiRes.status === 403 || apiData.kycBlocked) {
+            return {
+              success: false,
+              kycBlocked: true,
+              message: apiData.error || apiData.message || 'Driver KYC and selected vehicle must both be approved by Admin before accepting rides.'
+            };
+          }
           if (apiData.success) {
             patchSuccess = true;
             finalRow = apiData.row || { ...existingRow, ...patchBody, notes: mergedNotes };
@@ -3417,10 +3458,16 @@
           body: JSON.stringify({ action: 'publish', ...ridePayload })
         });
         const data = await resp.json().catch(() => ({}));
+        if (resp.status === 403 || resp.status === 400 || data.kycBlocked) {
+          throw new Error(data.error || 'Only approved drivers with an approved vehicle can publish rides.');
+        }
         if (data.success && data.ride) {
           publishedRide = data.ride;
         }
       } catch (apiErr) {
+        if (/approved|KYC|vehicle|rejected|pending|suspended|blocked/i.test(apiErr.message || '')) {
+          throw apiErr;
+        }
         console.warn('api/scheduled-rides publish notice:', apiErr.message);
       }
 

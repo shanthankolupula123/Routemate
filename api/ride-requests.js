@@ -1,4 +1,5 @@
 const { getActiveRide, saveActiveRide, clearActiveRide } = require('./_store');
+const { verifyDriverAndVehicleApproved } = require('./driver-kyc');
 
 module.exports = async (req, res) => {
   res.setHeader('Access-Control-Allow-Origin', '*');
@@ -156,6 +157,22 @@ module.exports = async (req, res) => {
       const driverEmail = String(driver.email || '').toLowerCase().trim();
       if ((riderId && driverId && riderId === driverId) || (riderEmail && driverEmail && riderEmail === driverEmail)) {
         return res.status(403).json({ success: false, error: 'A user cannot accept their own booked ride.' });
+      }
+
+      // Strict Driver KYC + Active Vehicle Approval Guard
+      const approvalCheck = await verifyDriverAndVehicleApproved({
+        userId: driver.id,
+        email: driver.email,
+        vehicleNumber: driver.vehicleNumber || driver.vehicle_number,
+        vehicleType: driver.vehicleType || driver.vehicle_type
+      });
+      if (!approvalCheck.allowed) {
+        return res.status(403).json({
+          success: false,
+          kycBlocked: true,
+          code: approvalCheck.code,
+          error: approvalCheck.reason
+        });
       }
 
       if (active.id !== requestId && requestId !== active.id) {

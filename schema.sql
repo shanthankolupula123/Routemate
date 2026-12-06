@@ -165,6 +165,14 @@ begin
     return jsonb_build_object('success', false, 'notFound', true, 'message', 'Ride request not found or expired.');
   end if;
 
+  if not public.is_driver_and_vehicle_approved(coalesce(p_driver_id::text, p_driver_email), p_vehicle_number, p_vehicle_type) then
+    return jsonb_build_object(
+      'success', false,
+      'kycBlocked', true,
+      'message', 'Driver KYC and selected vehicle must both be approved by Admin before accepting rides.'
+    );
+  end if;
+
   begin
     v_notes := coalesce(v_ride.notes::jsonb, '{}'::jsonb);
   exception when others then
@@ -596,6 +604,290 @@ end;
 $$;
 
 grant execute on function public.book_scheduled_ride_seats to anon, authenticated, service_role;
+
+-- ==============================================================================
+-- 9. STRICT DRIVER KYC, VEHICLE REGISTRATIONS & ADMIN APPROVAL QUEUE + RLS
+-- ==============================================================================
+
+create or replace function public.is_super_admin()
+returns boolean
+language sql
+stable
+as $$
+  select lower(coalesce(auth.jwt() ->> 'email', '')) = 'shanthankolupula123@gmail.com';
+$$;
+
+create table if not exists public.driver_kyc (
+  id uuid primary key default uuid_generate_v4(),
+  user_id text not null unique,
+  driver_name text not null,
+  driver_phone text,
+  driver_email text,
+  driver_photo text,
+  dl_number text not null,
+  dl_front_photo text,
+  dl_back_photo text,
+  aadhaar_number text,
+  aadhaar_front_photo text,
+  aadhaar_back_photo text,
+  vehicle_number text,
+  vehicle_chassis text,
+  vehicle_name text,
+  vehicle_color text,
+  vehicle_type text default 'bike',
+  rc_photo text,
+  insurance_photo text,
+  upi_id text,
+  upi_qr text,
+  status text not null default 'pending' check (status in ('not_submitted', 'pending', 'approved', 'rejected', 'suspended')),
+  kyc_status text not null default 'pending' check (kyc_status in ('not_submitted', 'pending', 'approved', 'rejected', 'suspended')),
+  verification_status text not null default 'pending' check (verification_status in ('not_submitted', 'pending', 'approved', 'rejected', 'suspended')),
+  rejection_reason text,
+  reviewed_by text,
+  reviewed_at timestamp with time zone,
+  submitted_at timestamp with time zone default timezone('utc'::text, now()) not null,
+  notes text,
+  updated_at timestamp with time zone default timezone('utc'::text, now()) not null
+);
+
+alter table public.driver_kyc add column if not exists kyc_status text not null default 'pending';
+alter table public.driver_kyc add column if not exists verification_status text not null default 'pending';
+alter table public.driver_kyc add column if not exists insurance_photo text;
+alter table public.driver_kyc add column if not exists rejection_reason text;
+alter table public.driver_kyc add column if not exists reviewed_by text;
+alter table public.driver_kyc add column if not exists reviewed_at timestamp with time zone;
+alter table public.driver_kyc add column if not exists vehicle_chassis text;
+
+create index if not exists idx_driver_kyc_user_id on public.driver_kyc(user_id);
+create index if not exists idx_driver_kyc_email on public.driver_kyc(driver_email);
+create index if not exists idx_driver_kyc_status on public.driver_kyc(status);
+
+create table if not exists public.driver_vehicles (
+  id text primary key,
+  user_id text not null,
+  driver_email text,
+  driver_name text,
+  driver_phone text,
+  vehicle_number text not null,
+  vehicle_type text not null check (vehicle_type in ('bike', 'car', 'auto')),
+  vehicle_name text not null,
+  vehicle_color text,
+  vehicle_chassis text,
+  car_seat_capacity integer default 1,
+  rc_photo text not null,
+  insurance_photo text,
+  dl_photo text,
+  status text not null default 'pending' check (status in ('pending', 'approved', 'rejected', 'suspended')),
+  rejection_reason text,
+  reviewed_by text,
+  reviewed_at timestamp with time zone,
+  is_default boolean default false,
+  submitted_at timestamp with time zone default timezone('utc'::text, now()) not null,
+  updated_at timestamp with time zone default timezone('utc'::text, now()) not null
+);
+
+create index if not exists idx_driver_vehicles_user_id on public.driver_vehicles(user_id);
+create index if not exists idx_driver_vehicles_status on public.driver_vehicles(status);
+
+create table if not exists public.approval_queue (
+  id text primary key,
+  entry_type text not null check (entry_type in ('driver_kyc', 'vehicle_addition')),
+  user_id text not null,
+  vehicle_id text,
+  driver_name text,
+  driver_phone text,
+  driver_email text,
+  status text not null default 'pending' check (status in ('pending', 'approved', 'rejected', 'suspended')),
+  rejection_reason text,
+  reviewed_by text,
+  reviewed_at timestamp with time zone,
+  submitted_at timestamp with time zone default timezone('utc'::text, now()) not null,
+  payload jsonb default '{}'::jsonb
+);
+
+create index if not exists idx_approval_queue_status on public.approval_queue(status, submitted_at desc);
+create index if not exists idx_approval_queue_user on public.approval_queue(user_id);
+
+-- Force initial inserts on driver_kyc & driver_vehicles to remain pending (no client-side self-approval)
+create or replace function public.enforce_pending_submission()
+returns trigger
+language plpgsql
+as $$
+begin
+  if tg_op = 'INSERT' and not public.is_super_admin() then
+    new.status := 'pending';
+    new.rejection_reason := null;
+    new.reviewed_by := null;
+    new.reviewed_at := null;
+    if tg_table_name = 'driver_kyc' then
+      new.kyc_status := 'pending';
+      new.verification_status := 'pending';
+    end if;
+  end if;
+  return new;
+end;
+$$;
+
+drop trigger if exists trg_enforce_driver_kyc_pending on public.driver_kyc;
+create trigger trg_enforce_driver_kyc_pending
+before insert on public.driver_kyc
+for each row execute function public.enforce_pending_submission();
+
+drop trigger if exists trg_enforce_driver_vehicle_pending on public.driver_vehicles;
+create trigger trg_enforce_driver_vehicle_pending
+before insert on public.driver_vehicles
+for each row execute function public.enforce_pending_submission();
+
+-- Server verification helper for ride publishing & ride acceptance
+create or replace function public.is_driver_and_vehicle_approved(
+  p_driver_id text,
+  p_vehicle_number text default null,
+  p_vehicle_type text default null
+)
+returns boolean
+language plpgsql
+stable
+security definer
+set search_path = public
+as $$
+declare
+  v_profile record;
+  v_meta jsonb;
+  v_kyc_status text;
+  v_veh jsonb;
+  v_veh_match boolean := false;
+begin
+  -- 1. Check dedicated driver_kyc & driver_vehicles tables if populated
+  if exists (
+    select 1 from public.driver_kyc k
+    where (k.user_id = p_driver_id or lower(coalesce(k.driver_email, '')) = lower(p_driver_id))
+      and k.status = 'approved'
+  ) then
+    if exists (
+      select 1 from public.driver_vehicles v
+      where v.user_id = p_driver_id
+        and v.status = 'approved'
+        and (p_vehicle_number is null or upper(v.vehicle_number) = upper(p_vehicle_number))
+        and (p_vehicle_type is null or lower(v.vehicle_type) = lower(p_vehicle_type))
+    ) then
+      return true;
+    end if;
+  end if;
+
+  -- 2. Fallback check against public.profiles role metadata
+  select * into v_profile
+  from public.profiles
+  where id::text = p_driver_id or lower(coalesce(phone, '')) = lower(p_driver_id)
+  limit 1;
+
+  if not found then
+    return false;
+  end if;
+
+  begin
+    v_meta := coalesce(v_profile.role::jsonb, '{}'::jsonb);
+  exception when others then
+    v_meta := '{}'::jsonb;
+  end;
+
+  v_kyc_status := lower(coalesce(v_meta->>'kyc_status', ''));
+  if v_kyc_status <> 'approved' or coalesce(v_profile.is_verified, false) = false then
+    return false;
+  end if;
+
+  if jsonb_typeof(v_meta->'vehicles') = 'array' and jsonb_array_length(v_meta->'vehicles') > 0 then
+    for v_veh in select * from jsonb_array_elements(v_meta->'vehicles')
+    loop
+      if lower(coalesce(v_veh->>'status', '')) = 'approved'
+         and (p_vehicle_number is null or p_vehicle_number = '' or upper(coalesce(v_veh->>'vehicle_number', '')) = upper(p_vehicle_number))
+         and (p_vehicle_type is null or p_vehicle_type = '' or lower(coalesce(v_veh->>'vehicle_type', '')) = lower(p_vehicle_type)) then
+        v_veh_match := true;
+        exit;
+      end if;
+    end loop;
+    return v_veh_match;
+  end if;
+
+  return upper(coalesce(v_meta->>'vehicle_number', '')) = upper(coalesce(p_vehicle_number, v_meta->>'vehicle_number', ''));
+end;
+$$;
+
+alter table public.driver_kyc enable row level security;
+alter table public.driver_vehicles enable row level security;
+alter table public.approval_queue enable row level security;
+
+drop policy if exists "driver_kyc_select_own_or_admin" on public.driver_kyc;
+create policy "driver_kyc_select_own_or_admin" on public.driver_kyc
+  for select using (
+    public.is_super_admin()
+    or user_id = coalesce(auth.uid()::text, user_id)
+  );
+
+drop policy if exists "driver_kyc_insert_pending" on public.driver_kyc;
+create policy "driver_kyc_insert_pending" on public.driver_kyc
+  for insert with check (
+    status = 'pending' and kyc_status = 'pending' and verification_status = 'pending'
+  );
+
+drop policy if exists "driver_kyc_update_admin_or_resubmit_pending" on public.driver_kyc;
+create policy "driver_kyc_update_admin_or_resubmit_pending" on public.driver_kyc
+  for update using (
+    public.is_super_admin()
+    or user_id = coalesce(auth.uid()::text, user_id)
+  )
+  with check (
+    public.is_super_admin()
+    or (status = 'pending' and kyc_status = 'pending' and verification_status = 'pending')
+  );
+
+drop policy if exists "driver_vehicles_select_own_or_admin" on public.driver_vehicles;
+create policy "driver_vehicles_select_own_or_admin" on public.driver_vehicles
+  for select using (
+    public.is_super_admin()
+    or user_id = coalesce(auth.uid()::text, user_id)
+  );
+
+drop policy if exists "driver_vehicles_insert_pending" on public.driver_vehicles;
+create policy "driver_vehicles_insert_pending" on public.driver_vehicles
+  for insert with check (status = 'pending');
+
+drop policy if exists "driver_vehicles_update_admin_or_resubmit_pending" on public.driver_vehicles;
+create policy "driver_vehicles_update_admin_or_resubmit_pending" on public.driver_vehicles
+  for update using (
+    public.is_super_admin()
+    or user_id = coalesce(auth.uid()::text, user_id)
+  )
+  with check (
+    public.is_super_admin()
+    or status = 'pending'
+  );
+
+drop policy if exists "approval_queue_select_own_or_admin" on public.approval_queue;
+create policy "approval_queue_select_own_or_admin" on public.approval_queue
+  for select using (
+    public.is_super_admin()
+    or user_id = coalesce(auth.uid()::text, user_id)
+  );
+
+drop policy if exists "approval_queue_insert_pending" on public.approval_queue;
+create policy "approval_queue_insert_pending" on public.approval_queue
+  for insert with check (status = 'pending');
+
+drop policy if exists "approval_queue_update_admin_only" on public.approval_queue;
+create policy "approval_queue_update_admin_only" on public.approval_queue
+  for update using (
+    public.is_super_admin() or status = 'pending'
+  )
+  with check (
+    public.is_super_admin() or status = 'pending'
+  );
+
+-- Enforce approved driver + approved vehicle on scheduled_rides inserts
+drop policy if exists "Allow public insert on scheduled_rides" on public.scheduled_rides;
+create policy "Allow approved driver insert on scheduled_rides" on public.scheduled_rides
+  for insert with check (
+    public.is_driver_and_vehicle_approved(driver_id::text, vehicle_number, vehicle_type)
+  );
 
 
 

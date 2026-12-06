@@ -112,10 +112,12 @@
     },
     admin: {
       submissions: [],
+      approvalQueue: [],
       feedbacks: [],
       broadcasts: [],
       activeBroadcastAudience: 'all',
       activeFilter: 'pending', // 'pending' | 'approved' | 'rejected' | 'all'
+      activeTypeFilter: 'all', // 'all' | 'driver_kyc' | 'vehicle_addition'
       activeSafetyFilter: 'alerts', // 'alerts' | 'low' | 'all'
       activeSection: 'kyc', // 'kyc' | 'safety' | 'broadcast'
       isLoading: false
@@ -3142,6 +3144,13 @@
 
     loadAdminKycSubmissions();
     loadAdminSafetyData();
+    if (!window._adminQueuePollTimer) {
+      window._adminQueuePollTimer = setInterval(() => {
+        if (state.activeTab === 'admin' && isAuthorizedSuperAdmin(state.currentUser)) {
+          loadAdminKycSubmissions(false);
+        }
+      }, 12000);
+    }
     if (window.lucide) lucide.createIcons();
   };
   window.openAdminPanelDirect = window.openAdminScreenDirect;
@@ -4046,6 +4055,25 @@
   }
 
   window.acceptDriverRide = async function (rideId) {
+    // 0. Strict Driver KYC & Approved Vehicle Guard
+    if (state.kyc?.status !== 'approved' || state.currentUser?.kyc_status !== 'approved') {
+      const kStatus = state.kyc?.status || state.currentUser?.kyc_status || 'not_submitted';
+      showToast(
+        kStatus === 'pending'
+          ? 'Your Driver KYC is pending Admin approval. You can accept rides once approved.'
+          : 'Complete & verify Driver KYC (Admin Approved) before accepting rides.',
+        'warning'
+      );
+      return;
+    }
+
+    const allRegisteredVehs = state.kyc?.submission?.vehicles || [];
+    const activeVeh = state.driverActiveVehicle;
+    if (allRegisteredVehs.length > 0 && (!activeVeh || activeVeh.status !== 'approved')) {
+      showToast('Your active vehicle is still pending Admin approval or rejected. Activate an approved vehicle to accept rides.', 'warning');
+      return;
+    }
+
     const target = state.incomingRides.find(r => r.id === rideId);
     if (!target) {
       showToast('Ride request no longer available.', 'info');
@@ -4779,6 +4807,19 @@
       return;
     }
 
+    if (!state.driverOnline) {
+      if (state.kyc?.status !== 'approved' || state.currentUser?.kyc_status !== 'approved') {
+        showToast('Driver KYC must be approved by Admin before going Online.', 'warning');
+        return;
+      }
+      const vehList = state.kyc?.submission?.vehicles || [];
+      const approvedVehs = vehList.filter(v => v.status === 'approved');
+      if ((vehList.length > 0 && approvedVehs.length === 0) || !state.approvedVehicleTypes || state.approvedVehicleTypes.length === 0) {
+        showToast('At least one Admin-approved vehicle is required before going Online.', 'warning');
+        return;
+      }
+    }
+
     if (!state.driverOnline && (state.wallet?.balance || 0) < 0) {
       showToast('⚠️ Negative wallet balance! Recharge your wallet to resume receiving rides.', 'warning');
       if (typeof openDriverWalletRechargeModal === 'function') {
@@ -5305,6 +5346,18 @@
       return;
     }
 
+    if (state.kyc?.status !== 'approved' || user.kyc_status !== 'approved') {
+      showToast('Your Driver KYC must be approved by Admin before publishing rides.', 'warning');
+      return;
+    }
+
+    const approvedVehicles = (state.kyc?.submission?.vehicles || []).filter(v => v.status === 'approved');
+    const hasLegacyApproved = (state.kyc?.submission?.vehicles || []).length === 0 && state.kyc?.status === 'approved';
+    if (approvedVehicles.length === 0 && !hasLegacyApproved) {
+      showToast('You need at least one Admin-approved vehicle before publishing a ride.', 'warning');
+      return;
+    }
+
     const modal = document.getElementById('scheduleRideModal');
     if (!modal) return;
 
@@ -5330,13 +5383,14 @@
       timeInput.value = '08:30';
     }
 
-    // Determine initial vehicle mode from approved KYC vehicles
+    // Determine initial vehicle mode strictly from approved KYC vehicles (never auto-approve)
     const approved = (state.approvedVehicleTypes && state.approvedVehicleTypes.length > 0)
       ? state.approvedVehicleTypes
-      : [state.driverActiveVehicleType || 'bike'];
+      : [];
 
-    let initialMode = state.driverActiveVehicleType || approved[0] || 'bike';
-    if (!approved.includes(initialMode)) initialMode = approved[0] || 'bike';
+    let initialMode = (state.driverActiveVehicleType && approved.includes(state.driverActiveVehicleType))
+      ? state.driverActiveVehicleType
+      : (approved[0] || '');
     state.selectedScheduleVehicleType = initialMode;
 
     renderScheduleVehicleSelector();
@@ -5359,7 +5413,7 @@
 
     const approved = (state.approvedVehicleTypes && state.approvedVehicleTypes.length > 0)
       ? state.approvedVehicleTypes
-      : [state.driverActiveVehicleType || 'bike'];
+      : [];
 
     const vehicles = [
       { type: 'bike', label: 'Bike', icon: '🛵', cap: '1 Pillion' },
@@ -5412,7 +5466,7 @@
   window.selectScheduleVehicleType = function (type) {
     const approved = (state.approvedVehicleTypes && state.approvedVehicleTypes.length > 0)
       ? state.approvedVehicleTypes
-      : [state.driverActiveVehicleType || 'bike'];
+      : [];
 
     if (!approved.includes(type)) {
       showToast(`Cannot select ${type.toUpperCase()}: requires verified KYC documents on file.`, 'warning');
@@ -5551,12 +5605,25 @@
       return;
     }
 
+    if (state.kyc?.status !== 'approved' || user.kyc_status !== 'approved') {
+      showToast('Your Driver KYC must be approved by Admin before publishing rides.', 'warning');
+      return;
+    }
+
+    const vType = state.selectedScheduleVehicleType || '';
+    const regVehicles = state.kyc?.submission?.vehicles || [];
+    const matchingApprovedVeh = regVehicles.find(v => String(v.vehicle_type || '').toLowerCase() === String(vType).toLowerCase() && v.status === 'approved');
+    const isLegacyApproved = regVehicles.length === 0 && vType && state.approvedVehicleTypes?.includes(vType);
+    if (!vType || (!matchingApprovedVeh && !isLegacyApproved)) {
+      showToast('Selected vehicle is not approved by Admin yet. Only approved vehicles can publish rides.', 'warning');
+      return;
+    }
+
     const date = document.getElementById('inputScheduleDate')?.value;
     const time = document.getElementById('inputScheduleTime')?.value;
     const pickup = document.getElementById('inputSchedulePickup')?.value?.trim();
     const drop = document.getElementById('inputScheduleDrop')?.value?.trim();
     const notes = document.getElementById('inputScheduleNotes')?.value?.trim();
-    const vType = state.selectedScheduleVehicleType || 'bike';
     const seats = state.selectedScheduleSeats || 1;
 
     if (!date || !time) {
@@ -5587,9 +5654,10 @@
       ? window.calculateTieredFuelShareFare(dist, vType, 1)
       : { baseFarePerSeat: (vType === 'car' ? Math.max(45, Math.round(35 + dist * 2.00)) : (vType === 'auto' ? Math.max(30, Math.round(25 + dist * 1.50)) : Math.max(20, Math.round(15 + dist * 0.90)))) };
 
-    // Resolve driver vehicle info & verified contact phone
-    let vehName = state.driverActiveVehicle?.vehicle_name || state.kyc?.submission?.vehicle_name || 'Verified Commuter Vehicle';
-    let vehNumber = state.driverActiveVehicle?.vehicle_number || state.kyc?.submission?.vehicle_number || 'TG 08 AB 1234';
+    // Resolve driver vehicle info strictly from approved vehicle & verified contact phone
+    const approvedVeh = (state.kyc?.submission?.vehicles || []).find(v => String(v.vehicle_type || '').toLowerCase() === String(vType).toLowerCase() && v.status === 'approved') || state.driverActiveVehicle;
+    let vehName = approvedVeh?.vehicle_name || state.kyc?.submission?.vehicle_name || 'Verified Commuter Vehicle';
+    let vehNumber = approvedVeh?.vehicle_number || state.kyc?.submission?.vehicle_number || '';
     let driverUpi = (typeof getResolvedUserUpiId === 'function') ? getResolvedUserUpiId() : (state.driverUpi?.upiId || '');
     let driverPhone = user.phone || state.kyc?.submission?.driver_phone || state.kyc?.submission?.phone || state.driverKycData?.phone || '';
 
@@ -5604,6 +5672,7 @@
 
     const payload = {
       driverId: user.id || user.phone,
+      driverEmail: user.email || '',
       driverName: user.name || 'Verified Driver',
       driverPhone: driverPhone,
       driverAvatar: user.avatar || 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?auto=format&fit=crop&w=256&q=80',
@@ -6874,11 +6943,52 @@
         state.wallet.balance = state.wallet.balance || 100;
       }
 
+      // Merge vehicles and admin decision notifications cleanly from backend response
+      if (kycRes) {
+        if (Array.isArray(kycRes.vehicles) && kycRes.vehicles.length > 0) {
+          if (submission) submission.vehicles = kycRes.vehicles;
+          user.vehicles = kycRes.vehicles;
+        }
+        if (Array.isArray(kycRes.notifications) && kycRes.notifications.length > 0 && state.notifications) {
+          const clearedAt = Number(localStorage.getItem('routemate_notifs_cleared_at_' + (user.id || user.email || 'guest')) || 0);
+          let notifAdded = false;
+          kycRes.notifications.forEach(dn => {
+            const ts = new Date(dn.created_at || 0).getTime();
+            if (clearedAt > 0 && ts <= clearedAt) return;
+            if (!state.notifications.items.some(it => it.id === dn.id)) {
+              state.notifications.items.unshift({
+                id: dn.id,
+                type: dn.type || 'kyc_decision',
+                title: dn.title || 'Verification Update',
+                message: dn.message || '',
+                timestamp: dn.created_at,
+                icon: dn.status === 'approved' ? 'shield-check' : 'alert-circle',
+                iconBg: dn.status === 'approved' ? 'bg-emerald-100 text-emerald-700' : 'bg-rose-100 text-rose-700',
+                action: { label: 'Open Driver Tab', tab: 'drive' },
+                read: state.notifications.readIds.has(dn.id)
+              });
+              notifAdded = true;
+            }
+          });
+          if (notifAdded) {
+            if (typeof updateNotificationBadge === 'function') updateNotificationBadge();
+            if (typeof renderNotifications === 'function') renderNotifications();
+          }
+        }
+      }
+
       // Persist state in memory & localStorage to stop session disconnects
       user.kyc_status = status;
-      try { localStorage.setItem('routemate_user', JSON.stringify(user)); } catch (e) {}
+      if (window.db?.auth?.persistLocalUser) {
+        window.db.auth.persistLocalUser(user);
+      } else {
+        try { localStorage.setItem('routemate_user', JSON.stringify(user)); } catch (e) {}
+      }
       if (submission) {
         try { localStorage.setItem('routemate_driver_kyc', JSON.stringify(submission)); } catch (e) {}
+      }
+      if (typeof renderProfileVehicles === 'function') {
+        renderProfileVehicles();
       }
 
       if (!gateContainer) return;
@@ -6960,8 +7070,14 @@
         `;
 
         renderDriverActiveVehicleCard();
-        startDriverRadar();
-        if (forceRefresh) showToast('KYC Verified! You can now offer rides.', 'success');
+        if (state.approvedVehicleTypes && state.approvedVehicleTypes.length > 0) {
+          startDriverRadar();
+          if (forceRefresh) showToast('KYC Verified! You can now offer rides.', 'success');
+        } else {
+          if (window.db?.matching) window.db.matching.stopDriverPolling();
+          state.driverOnline = false;
+          if (forceRefresh) showToast('Your KYC is approved, but your vehicle is still pending Admin verification.', 'warning');
+        }
       }
       // -----------------------------------------------------------------------
       // CASE 2: PENDING KYC APPROVAL
@@ -7291,20 +7407,57 @@
 
     state.kyc.currentStep = 1;
 
-    // Prefill user details if available
+    // Prefill user details & previous submission fields (enables seamless edit & re-submit on rejection)
+    const sub = state.kyc?.submission || {};
     const nameInput = document.getElementById('kycInputDriverName');
     const phoneInput = document.getElementById('kycInputDriverPhone');
     const upiInput = document.getElementById('kycInputUpiId');
-    if (nameInput && state.currentUser?.name) {
-      nameInput.value = state.currentUser.name;
+    const dlInput = document.getElementById('kycInputDlNumber');
+    const aadhaarInput = document.getElementById('kycInputAadhaarNumber');
+    const vehNumInput = document.getElementById('kycInputVehicleNumber');
+    const chassisInput = document.getElementById('kycInputChassisNumber');
+    const vehNameInput = document.getElementById('kycInputVehicleName');
+    const vehColorInput = document.getElementById('kycInputVehicleColor');
+    const vehTypeSelect = document.getElementById('kycSelectVehicleType');
+
+    if (nameInput && (sub.driver_name || state.currentUser?.name)) {
+      nameInput.value = sub.driver_name || state.currentUser.name;
     }
-    if (phoneInput && state.currentUser?.phone) {
-      const cleanPhone = String(state.currentUser.phone).replace(/\D/g, '').slice(-10);
+    if (phoneInput && (sub.driver_phone || state.currentUser?.phone)) {
+      const cleanPhone = String(sub.driver_phone || state.currentUser.phone).replace(/\D/g, '').slice(-10);
       phoneInput.value = cleanPhone;
     }
     if (upiInput) {
-      const existingUpi = state.driverUpi?.upiId || state.kyc?.submission?.upi_id || state.currentUser?.upi_id || state.currentUser?.upiId || '';
+      const existingUpi = state.driverUpi?.upiId || sub.upi_id || state.currentUser?.upi_id || state.currentUser?.upiId || '';
       if (existingUpi) upiInput.value = existingUpi;
+    }
+    if (dlInput && sub.dl_number) dlInput.value = sub.dl_number;
+    if (aadhaarInput && sub.aadhaar_number) {
+      aadhaarInput.value = String(sub.aadhaar_number).replace(/\D/g, '').replace(/(\d{4})(?=\d)/g, '$1 ').trim();
+    }
+    if (vehNumInput && sub.vehicle_number) vehNumInput.value = sub.vehicle_number;
+    if (chassisInput && (sub.vehicle_chassis || sub.chassis_number)) chassisInput.value = sub.vehicle_chassis || sub.chassis_number;
+    if (vehNameInput && sub.vehicle_name) vehNameInput.value = sub.vehicle_name;
+    if (vehColorInput && sub.vehicle_color) vehColorInput.value = sub.vehicle_color;
+    if (vehTypeSelect && sub.vehicle_type) vehTypeSelect.value = sub.vehicle_type;
+
+    if (sub.driver_photo && !state.kyc.formData.driver_photo) state.kyc.formData.driver_photo = sub.driver_photo;
+    if (sub.dl_front_photo && !state.kyc.formData.dl_front) state.kyc.formData.dl_front = sub.dl_front_photo;
+    if (sub.dl_back_photo && !state.kyc.formData.dl_back) state.kyc.formData.dl_back = sub.dl_back_photo;
+    if (sub.aadhaar_front_photo && !state.kyc.formData.aadhaar_front) state.kyc.formData.aadhaar_front = sub.aadhaar_front_photo;
+    if (sub.aadhaar_back_photo && !state.kyc.formData.aadhaar_back) state.kyc.formData.aadhaar_back = sub.aadhaar_back_photo;
+    if (sub.rc_photo && !state.kyc.formData.rc_photo) state.kyc.formData.rc_photo = sub.rc_photo;
+    if (sub.upi_qr && !state.kyc.formData.upi_qr) state.kyc.formData.upi_qr = sub.upi_qr;
+
+    const rejBanner = document.getElementById('kycModalRejBanner');
+    const rejText = document.getElementById('kycModalRejReasonText');
+    if (rejBanner) {
+      if (state.kyc?.status === 'rejected') {
+        rejBanner.classList.remove('hidden');
+        if (rejText) rejText.textContent = sub.rejection_reason || 'Please upload clear documents and re-submit for verification.';
+      } else {
+        rejBanner.classList.add('hidden');
+      }
     }
 
     const errBox = document.getElementById('kycFormErrorMsg');
@@ -7466,21 +7619,38 @@
     input.value = formatted;
   };
 
+  function readDocumentFileAsDataUrl(file, maxWidth = 1200, quality = 0.76) {
+    if (!file) return Promise.reject(new Error('No document file provided.'));
+    const isPdf = file.type === 'application/pdf' || /\.pdf$/i.test(file.name || '');
+    if (isPdf) {
+      if (file.size > 3 * 1024 * 1024) {
+        return Promise.reject(new Error('PDF document must be under 3 MB. Please upload a smaller PDF or JPG/PNG photo.'));
+      }
+      return new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = (ev) => resolve(ev.target.result);
+        reader.onerror = () => reject(new Error('Failed to read PDF file.'));
+        reader.readAsDataURL(file);
+      });
+    }
+    return compressImage(file, maxWidth, quality);
+  }
+
   window.handleKycFileSelect = async function (e, fieldKey) {
     const file = e.target?.files?.[0];
     if (!file) return;
 
     try {
-      showToast('Compressing photo for fast upload...', 'info');
-      const compressedDataUrl = await compressImage(file, 1200, 0.72);
+      showToast('Processing document for upload...', 'info');
+      const compressedDataUrl = await readDocumentFileAsDataUrl(file, 1200, 0.74);
       state.kyc.formData[fieldKey] = compressedDataUrl;
 
       // Update thumbnail preview instantly
       refreshKycPreviews();
-      showToast('Photo uploaded & preview verified ✓', 'success');
+      showToast('Document attached ✓', 'success');
     } catch (err) {
-      console.error('Image compression error:', err);
-      showToast('Failed to process image: ' + err.message, 'danger');
+      console.error('Document processing error:', err);
+      showToast('Failed to process document: ' + err.message, 'danger');
     }
   };
 
@@ -7730,6 +7900,7 @@
   // PROFILE VEHICLE MANAGEMENT ("MY VEHICLES" / "ADD ANOTHER VEHICLE")
   // -------------------------------------------------------------------------
   let addVehicleRcCompressedBase64 = null;
+  let addVehicleInsuranceCompressedBase64 = null;
   let addVehicleCarDlCompressedBase64 = null;
 
   window.handleAddVehicleTypeChange = function (type) {
@@ -7861,11 +8032,51 @@
     }
   };
 
-  window.openAddVehicleModal = function () {
+  window.handleAddVehicleInsuranceFile = async function (e) {
+    const file = e.target.files && e.target.files[0];
+    if (!file) return;
+
+    const previewContainer = document.getElementById('addVehicleInsurancePreviewContainer');
+    const promptContainer = document.getElementById('addVehicleInsurancePrompt');
+    const previewImg = document.getElementById('addVehicleInsurancePreviewImg');
+    const pdfBadge = document.getElementById('addVehicleInsurancePdfBadge');
+    const errBox = document.getElementById('addVehicleErrorMsg');
+
+    try {
+      if (errBox) errBox.classList.add('hidden');
+      showToast('Processing Insurance document...', 'info');
+      const compressed = await readDocumentFileAsDataUrl(file, 1200, 0.8);
+      addVehicleInsuranceCompressedBase64 = compressed;
+
+      const isPdf = String(compressed).startsWith('data:application/pdf');
+      if (previewImg) {
+        previewImg.src = isPdf ? '' : compressed;
+        previewImg.classList.toggle('hidden', isPdf);
+      }
+      if (pdfBadge) pdfBadge.classList.toggle('hidden', !isPdf);
+      if (previewContainer) previewContainer.classList.remove('hidden');
+      if (promptContainer) promptContainer.classList.add('hidden');
+      showToast('Insurance document attached ✓', 'success');
+    } catch (err) {
+      console.error('Insurance upload failed:', err);
+      if (errBox) {
+        errBox.textContent = err.message || 'Failed to process Insurance file.';
+        errBox.classList.remove('hidden');
+      }
+    }
+  };
+
+  window.openAddVehicleModal = function (editVehicleId = null) {
+    if (state.kyc?.status !== 'approved') {
+      showToast('Complete and get your Driver KYC approved by Admin before adding vehicles.', 'warning');
+      return;
+    }
+
     const modal = document.getElementById('addVehicleModal');
     if (!modal) return;
 
     addVehicleRcCompressedBase64 = null;
+    addVehicleInsuranceCompressedBase64 = null;
     addVehicleCarDlCompressedBase64 = null;
 
     const form = document.getElementById('addVehicleForm');
@@ -7874,7 +8085,15 @@
     const previewContainer = document.getElementById('addVehicleRcPreviewContainer');
     const promptContainer = document.getElementById('addVehicleRcPrompt');
     const previewImg = document.getElementById('addVehicleRcPreviewImg');
+    const insPreviewContainer = document.getElementById('addVehicleInsurancePreviewContainer');
+    const insPrompt = document.getElementById('addVehicleInsurancePrompt');
+    const insPreviewImg = document.getElementById('addVehicleInsurancePreviewImg');
+    const insPdfBadge = document.getElementById('addVehicleInsurancePdfBadge');
     const errBox = document.getElementById('addVehicleErrorMsg');
+    const rejBanner = document.getElementById('addVehicleRejBanner');
+    const rejReasonText = document.getElementById('addVehicleRejReasonText');
+    const editIdInput = document.getElementById('addVehicleEditIdInput');
+    const submitText = document.getElementById('addVehicleSubmitBtnText');
 
     const carDlWrap = document.getElementById('addVehicleCarDlWrap');
     const carDlPreview = document.getElementById('addVehicleCarDlPreviewContainer');
@@ -7885,6 +8104,11 @@
     if (promptContainer) promptContainer.classList.remove('hidden');
     if (previewImg) previewImg.src = '';
 
+    if (insPreviewContainer) insPreviewContainer.classList.add('hidden');
+    if (insPrompt) insPrompt.classList.remove('hidden');
+    if (insPreviewImg) insPreviewImg.src = '';
+    if (insPdfBadge) insPdfBadge.classList.add('hidden');
+
     if (carDlWrap) carDlWrap.classList.add('hidden');
     if (carDlPreview) carDlPreview.classList.add('hidden');
     if (carDlPrompt) carDlPrompt.classList.remove('hidden');
@@ -7894,9 +8118,57 @@
       errBox.classList.add('hidden');
       errBox.textContent = '';
     }
+    if (rejBanner) rejBanner.classList.add('hidden');
+    if (editIdInput) editIdInput.value = '';
+    if (submitText) submitText.textContent = 'Submit Vehicle';
 
-    selectAddVehicleCarSeats(4);
-    handleAddVehicleTypeChange('bike');
+    const vehiclesList = state.kyc?.submission?.vehicles || state.currentUser?.vehicles || [];
+    const targetVeh = editVehicleId ? vehiclesList.find(v => v.id === editVehicleId) : null;
+
+    if (targetVeh) {
+      if (editIdInput) editIdInput.value = targetVeh.id;
+      const vType = String(targetVeh.vehicle_type || 'bike').toLowerCase();
+      const radio = document.querySelector(`input[name="addVehicleType"][value="${vType}"]`);
+      if (radio) radio.checked = true;
+      handleAddVehicleTypeChange(vType);
+      selectAddVehicleCarSeats(targetVeh.car_seat_capacity || 4);
+
+      const nameEl = document.getElementById('addVehicleNameInput');
+      const colorEl = document.getElementById('addVehicleColorInput');
+      const numEl = document.getElementById('addVehicleNumberInput');
+      const chassisEl = document.getElementById('addVehicleChassisInput');
+      if (nameEl && targetVeh.vehicle_name) nameEl.value = targetVeh.vehicle_name;
+      if (colorEl && targetVeh.vehicle_color) colorEl.value = targetVeh.vehicle_color;
+      if (numEl && targetVeh.vehicle_number) numEl.value = targetVeh.vehicle_number;
+      if (chassisEl && (targetVeh.vehicle_chassis || targetVeh.chassis_number)) chassisEl.value = targetVeh.vehicle_chassis || targetVeh.chassis_number;
+
+      if (targetVeh.rc_photo) {
+        addVehicleRcCompressedBase64 = targetVeh.rc_photo;
+        if (previewImg && !String(targetVeh.rc_photo).startsWith('data:application/pdf')) previewImg.src = targetVeh.rc_photo;
+        if (previewContainer) previewContainer.classList.remove('hidden');
+        if (promptContainer) promptContainer.classList.add('hidden');
+      }
+      if (targetVeh.insurance_photo) {
+        addVehicleInsuranceCompressedBase64 = targetVeh.insurance_photo;
+        const isInsPdf = String(targetVeh.insurance_photo).startsWith('data:application/pdf');
+        if (insPreviewImg) {
+          insPreviewImg.src = isInsPdf ? '' : targetVeh.insurance_photo;
+          insPreviewImg.classList.toggle('hidden', isInsPdf);
+        }
+        if (insPdfBadge) insPdfBadge.classList.toggle('hidden', !isInsPdf);
+        if (insPreviewContainer) insPreviewContainer.classList.remove('hidden');
+        if (insPrompt) insPrompt.classList.add('hidden');
+      }
+      if (targetVeh.rejection_reason && rejBanner && rejReasonText) {
+        rejReasonText.textContent = targetVeh.rejection_reason;
+        rejBanner.classList.remove('hidden');
+      }
+      if (submitText) submitText.textContent = 'Re-submit for Approval';
+    } else {
+      selectAddVehicleCarSeats(4);
+      handleAddVehicleTypeChange('bike');
+    }
+
     modal.classList.remove('hidden');
     if (window.lucide) lucide.createIcons();
   };
@@ -7917,18 +8189,22 @@
 
     try {
       if (errBox) errBox.classList.add('hidden');
-      showToast('Compressing RC document...', 'info');
-      const compressed = await compressImage(file, 1200, 0.8);
+      showToast('Processing RC document...', 'info');
+      const compressed = await readDocumentFileAsDataUrl(file, 1200, 0.8);
       addVehicleRcCompressedBase64 = compressed;
 
-      if (previewImg) previewImg.src = compressed;
+      const isPdf = String(compressed).startsWith('data:application/pdf');
+      if (previewImg) {
+        previewImg.src = isPdf ? '' : compressed;
+        previewImg.alt = isPdf ? 'RC PDF Attached' : 'RC Preview';
+      }
       if (previewContainer) previewContainer.classList.remove('hidden');
       if (promptContainer) promptContainer.classList.add('hidden');
-      showToast('RC document attached', 'success');
+      showToast(isPdf ? 'RC PDF attached ✓' : 'RC document attached ✓', 'success');
     } catch (err) {
-      console.error('RC compression failed:', err);
+      console.error('RC upload failed:', err);
       if (errBox) {
-        errBox.textContent = 'Failed to process image file. Please choose a standard JPG or PNG.';
+        errBox.textContent = err.message || 'Failed to process RC file. Choose JPG, PNG, or PDF.';
         errBox.classList.remove('hidden');
       }
     }
@@ -8015,9 +8291,12 @@
         ? Math.min(8, Math.max(1, parseInt(document.getElementById('addVehicleCarSeatsInput')?.value || 4, 10)))
         : (vehicleType === 'auto' ? 3 : 1);
 
+      const resubmitVehicleId = document.getElementById('addVehicleEditIdInput')?.value?.trim() || null;
+
       const payload = {
         userId: user.id,
         user_id: user.id,
+        resubmitVehicleId,
         driverName: user.name || 'Driver',
         driver_name: user.name || 'Driver',
         driverEmail: user.email || '',
@@ -8039,6 +8318,8 @@
         vehicle_color: vehicleColor,
         rcPhoto: addVehicleRcCompressedBase64,
         rc_photo: addVehicleRcCompressedBase64,
+        insurancePhoto: addVehicleInsuranceCompressedBase64 || null,
+        insurance_photo: addVehicleInsuranceCompressedBase64 || null,
         dlPhoto: addVehicleCarDlCompressedBase64 || state.kyc?.submission?.dl_photo || null,
         dl_photo: addVehicleCarDlCompressedBase64 || state.kyc?.submission?.dl_photo || null
       };
@@ -8047,7 +8328,7 @@
         await window.db.kyc.addDriverVehicle(payload);
       }
 
-      showToast('Vehicle submitted! Super Admin will review your RC document.', 'success');
+      showToast('Vehicle submitted! Status: Pending Admin Approval.', 'success');
       closeAddVehicleModal();
 
       await checkDriverKycStatus(true);
@@ -8073,7 +8354,7 @@
     try {
       showToast('Switching active driving vehicle...', 'info');
       if (window.db?.kyc?.switchDriverVehicle) {
-        const result = await window.db.kyc.switchDriverVehicle(user.id, vehicleId);
+        const result = await window.db.kyc.switchDriverVehicle(user.id, vehicleId, user.email || null);
         showToast(result.message || 'Active driving vehicle updated!', 'success');
       }
       await checkDriverKycStatus(true);
@@ -8096,12 +8377,12 @@
     }
     card.classList.remove('hidden');
 
-    // Determine approved vehicles
+    // Determine approved vehicles strictly (never fake an approved vehicle when none exist in vehicles list)
     let vehicles = state.kyc?.submission?.vehicles || [];
     let approvedVehicles = vehicles.filter(v => v.status === 'approved');
 
-    // If no multi-vehicles list but main driver KYC is approved, derive from submission/driver
-    if (approvedVehicles.length === 0) {
+    // Only derive legacy primary vehicle when no vehicles array exists at all on an approved KYC profile
+    if (vehicles.length === 0 && approvedVehicles.length === 0) {
       const mainType = (state.kyc?.submission?.vehicle_type || state.kyc?.submission?.vehicle || 'bike').toLowerCase();
       approvedVehicles = [{
         id: 'primary',
@@ -8117,6 +8398,27 @@
     // Set of approved vehicle types
     const approvedTypes = Array.from(new Set(approvedVehicles.map(v => v.vehicle_type)));
     state.approvedVehicleTypes = approvedTypes;
+
+    if (approvedVehicles.length === 0) {
+      state.driverActiveVehicle = null;
+      state.driverActiveVehicleType = '';
+      if (window.db?.matching) window.db.matching.stopDriverPolling();
+      state.driverOnline = false;
+      const nameEl = document.getElementById('driverActiveVehicleName');
+      const plateEl = document.getElementById('driverActiveVehiclePlate');
+      const lockBadge = document.getElementById('driverActiveVehicleLockBadge');
+      const switchWrap = document.getElementById('driverVehicleSwitchWrap');
+      if (lockBadge) {
+        lockBadge.textContent = 'Vehicle Pending Approval';
+        lockBadge.className = 'px-1.5 py-0.2 rounded text-[9px] font-black bg-amber-100 text-amber-800 border border-amber-200';
+      }
+      if (nameEl) nameEl.textContent = 'No Approved Vehicle';
+      if (plateEl) plateEl.textContent = 'Pending Admin Verification';
+      if (switchWrap) {
+        switchWrap.innerHTML = `<button type="button" onclick="navigateToTab('profile')" class="px-2.5 py-1 rounded-full bg-amber-50 text-amber-800 text-[10px] font-bold border border-amber-200 cursor-pointer">View Vehicles</button>`;
+      }
+      return;
+    }
 
     // Determine currently active vehicle
     let activeVeh = approvedVehicles.find(v => v.is_default) || approvedVehicles[0];
@@ -8324,11 +8626,16 @@
                     </span>
                   ` : ''}
                 </div>
-                <div class="flex items-center gap-2 mt-0.5">
+                <div class="flex items-center gap-2 mt-0.5 flex-wrap">
                   <span class="font-mono font-bold text-xs text-slate-800 tracking-wide">${v.vehicle_number}</span>
                   ${v.rc_photo ? `
                     <button type="button" onclick="openImageLightbox('${v.rc_photo}', '${v.vehicle_number} RC Document')" class="text-[10px] text-blue-600 hover:text-blue-800 font-semibold underline cursor-pointer">
                       View RC
+                    </button>
+                  ` : ''}
+                  ${v.insurance_photo ? `
+                    <button type="button" onclick="openImageLightbox('${v.insurance_photo}', '${v.vehicle_number} Insurance Document')" class="text-[10px] text-indigo-600 hover:text-indigo-800 font-semibold underline cursor-pointer">
+                      View Insurance
                     </button>
                   ` : ''}
                 </div>
@@ -8343,7 +8650,7 @@
               ` : isPending ? `
                 <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-black bg-amber-50 text-amber-700 border border-amber-200">
                   <span class="w-1.5 h-1.5 rounded-full bg-amber-500 animate-ping"></span>
-                  Pending Review
+                  Pending Admin Approval
                 </span>
               ` : `
                 <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-black bg-rose-50 text-rose-700 border border-rose-200">
@@ -8353,9 +8660,12 @@
             </div>
           </div>
 
-          ${isRejected && v.rejection_reason ? `
-            <div class="p-2 rounded-lg bg-rose-50 text-rose-700 text-[11px] font-medium border border-rose-100">
-              Note: ${v.rejection_reason}
+          ${isRejected ? `
+            <div class="p-2.5 rounded-xl bg-rose-50 text-rose-800 text-[11px] font-semibold border border-rose-200 flex items-center justify-between gap-2 flex-wrap">
+              <span>Rejection Note: ${v.rejection_reason || 'RC / Vehicle documents require correction.'}</span>
+              <button type="button" onclick="openAddVehicleModal('${v.id}')" class="px-3 py-1 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-[10px] font-black transition cursor-pointer shadow-xs">
+                Fix & Re-submit
+              </button>
             </div>
           ` : ''}
 
@@ -8375,57 +8685,74 @@
   };
 
   // -------------------------------------------------------------------------
-  // SUPER ADMIN DASHBOARD ENGINE (shanthankolupula123@gmail.com)
+  // SUPER ADMIN APPROVAL QUEUE ENGINE (shanthankolupula123@gmail.com)
+  let _pendingAdminRejectContext = null;
+
   async function loadAdminKycSubmissions(showToastMsg = false) {
     const user = state.currentUser;
     if (!isAuthorizedSuperAdmin(user)) return;
-    const adminEmail = 'shanthankolupula123@gmail.com';
+    const adminEmail = user.email || 'shanthankolupula123@gmail.com';
 
-    if (showToastMsg) showToast('Refreshing driver submissions...', 'info');
+    if (showToastMsg) showToast('Refreshing Driver KYC & Vehicle Approval Queue...', 'info');
 
     try {
       let subs = [];
-      if (window.db?.kyc?.getAllKycSubmissions) {
+      let queue = [];
+      if (window.db?.kyc?.getApprovalQueue) {
+        const bundle = await window.db.kyc.getApprovalQueue(adminEmail);
+        subs = bundle.submissions || [];
+        queue = bundle.approvalQueue || [];
+      } else if (window.db?.kyc?.getAllKycSubmissions) {
         subs = await window.db.kyc.getAllKycSubmissions(adminEmail);
       }
 
       state.admin.submissions = subs || [];
+      state.admin.approvalQueue = queue || [];
 
-      // Compute statistics
-      let pendingCount = 0;
-      let approvedCount = 0;
-      let rejectedCount = 0;
-
-      subs.forEach(s => {
-        const hasPendingVeh = s.vehicles && s.vehicles.some(v => v.status === 'pending');
-        if (s.status === 'approved' && !hasPendingVeh) approvedCount++;
-        else if (s.status === 'rejected' && !hasPendingVeh) rejectedCount++;
-        else pendingCount++;
-      });
+      const pendingKycCount = queue.filter(q => q.entry_type === 'driver_kyc' && (q.status === 'pending' || !q.status)).length;
+      const pendingVehCount = queue.filter(q => q.entry_type === 'vehicle_addition' && (q.status === 'pending' || !q.status)).length;
+      const totalPendingCount = pendingKycCount + pendingVehCount;
+      const approvedDriversCount = subs.filter(s => s.status === 'approved').length;
 
       const mPending = document.getElementById('adminMetricPending');
       const mApproved = document.getElementById('adminMetricApproved');
-      const mRejected = document.getElementById('adminMetricRejected');
       const badgeFilter = document.getElementById('adminBadgeFilterPending');
       const headerBadge = document.getElementById('headerAdminBadge');
+      const bTypeAll = document.getElementById('adminBadgeTypeAll');
+      const bTypeKyc = document.getElementById('adminBadgeTypeKyc');
+      const bTypeVeh = document.getElementById('adminBadgeTypeVeh');
 
-      if (mPending) mPending.textContent = pendingCount;
-      if (mApproved) mApproved.textContent = approvedCount;
-      if (mRejected) mRejected.textContent = rejectedCount;
-      if (badgeFilter) badgeFilter.textContent = pendingCount;
+      if (mPending) mPending.textContent = totalPendingCount;
+      if (mApproved) mApproved.textContent = approvedDriversCount;
+      if (badgeFilter) badgeFilter.textContent = totalPendingCount;
+      if (bTypeAll) bTypeAll.textContent = totalPendingCount;
+      if (bTypeKyc) bTypeKyc.textContent = pendingKycCount;
+      if (bTypeVeh) bTypeVeh.textContent = pendingVehCount;
 
       if (headerBadge) {
-        headerBadge.classList.toggle('hidden', pendingCount === 0);
+        headerBadge.classList.toggle('hidden', totalPendingCount === 0);
       }
 
       renderAdminKycSubmissions();
-      if (showToastMsg) showToast(`Loaded ${subs.length} driver submissions.`, 'success');
+      if (showToastMsg) showToast(`Loaded ${queue.length} approval queue item(s).`, 'success');
     } catch (err) {
-      console.error('Failed to load admin submissions:', err);
+      console.error('Failed to load admin approval queue:', err);
       if (showToastMsg) showToast('Error loading submissions: ' + err.message, 'danger');
     }
   }
   window.loadAdminKycSubmissions = loadAdminKycSubmissions;
+
+  window.setAdminQueueTypeFilter = function (typeFilter) {
+    state.admin.activeTypeFilter = typeFilter || 'all';
+    ['all', 'driver_kyc', 'vehicle_addition'].forEach(t => {
+      const btn = document.getElementById(`adminTypeBtn-${t}`);
+      if (!btn) return;
+      btn.className = (t === state.admin.activeTypeFilter)
+        ? 'flex-1 py-1.5 px-2 rounded-xl bg-white text-slate-900 shadow-sm transition cursor-pointer text-center'
+        : 'flex-1 py-1.5 px-2 rounded-xl text-slate-500 hover:text-slate-800 transition cursor-pointer text-center';
+    });
+    renderAdminKycSubmissions();
+  };
 
   window.setAdminKycFilter = function (filter) {
     state.admin.activeFilter = filter;
@@ -8442,18 +8769,52 @@
     renderAdminKycSubmissions();
   };
 
+  function formatQueueTimestamp(ts) {
+    if (!ts) return 'Recently';
+    try {
+      return new Date(ts).toLocaleString('en-IN', {
+        day: '2-digit',
+        month: 'short',
+        year: 'numeric',
+        hour: '2-digit',
+        minute: '2-digit'
+      });
+    } catch (e) {
+      return String(ts);
+    }
+  }
+
+  function renderAdminDocThumbnail(src, label, caption) {
+    const safeCap = String(caption || label).replace(/'/g, "\\'");
+    const isPdf = src && (String(src).startsWith('data:application/pdf') || /\.pdf(\?|$)/i.test(String(src)));
+    return `
+      <div class="relative group aspect-square rounded-xl bg-slate-100 border border-slate-200 overflow-hidden cursor-pointer" onclick="openImageLightbox('${src || ''}', '${safeCap}')" title="${label}">
+        ${!src
+          ? `<div class="w-full h-full flex items-center justify-center text-[9px] text-slate-400 text-center px-1">${label}</div>`
+          : isPdf
+            ? `<div class="w-full h-full flex flex-col items-center justify-center bg-blue-50 text-blue-700 p-1"><span class="text-sm font-black">PDF</span><span class="text-[8px] font-bold">Tap View</span></div>`
+            : `<img src="${src}" alt="${label}" class="w-full h-full object-cover group-hover:scale-105 transition" onerror="this.onerror=null;this.parentElement.innerHTML='<div class=\\'w-full h-full flex items-center justify-center text-[9px] text-slate-400\\'>${label}</div>';" />`
+        }
+        <span class="absolute bottom-0 inset-x-0 bg-slate-900/75 text-white text-[8px] font-bold text-center py-0.5">${label}</span>
+      </div>
+    `;
+  }
+
   function renderAdminKycSubmissions() {
     const container = document.getElementById('adminKycListContainer');
     if (!container) return;
 
-    const filter = state.admin.activeFilter;
-    const all = state.admin.submissions || [];
-    const filtered = all.filter(s => {
-      if (filter === 'all') return true;
-      if (filter === 'pending') {
-        return s.status === 'pending' || !s.status || (s.vehicles && s.vehicles.some(v => v.status === 'pending'));
-      }
-      return s.status === filter;
+    const statusFilter = state.admin.activeFilter || 'pending';
+    const typeFilter = state.admin.activeTypeFilter || 'all';
+    const queue = state.admin.approvalQueue || [];
+
+    const filtered = queue.filter(item => {
+      const statusVal = item.status || 'pending';
+      const matchesStatus = statusFilter === 'all'
+        ? true
+        : (statusFilter === 'pending' ? (statusVal === 'pending' || !item.status) : statusVal === statusFilter);
+      const matchesType = typeFilter === 'all' ? true : item.entry_type === typeFilter;
+      return matchesStatus && matchesType;
     });
 
     if (filtered.length === 0) {
@@ -8462,30 +8823,27 @@
           <div class="w-12 h-12 rounded-full bg-slate-100 text-slate-400 mx-auto flex items-center justify-center mb-2">
             <i data-lucide="inbox" class="w-6 h-6"></i>
           </div>
-          <h4 class="text-xs font-bold text-slate-700">No submissions found</h4>
-          <p class="text-[11px] text-slate-400 mt-0.5">There are no drivers in the '${filter}' category.</p>
+          <h4 class="text-xs font-bold text-slate-700">No items in queue</h4>
+          <p class="text-[11px] text-slate-400 mt-0.5">No '${statusFilter}' entries found for this filter.</p>
         </div>
       `;
       if (window.lucide) lucide.createIcons();
       return;
     }
 
-    container.innerHTML = filtered.map(sub => {
-      const isSuspended = sub.status === 'suspended';
-      const isApproved = sub.status === 'approved';
-      const isRejected = sub.status === 'rejected';
-      const isPending = !isApproved && !isRejected && !isSuspended;
+    container.innerHTML = filtered.map(item => {
+      const isVehAddition = item.entry_type === 'vehicle_addition';
+      const isSuspended = item.status === 'suspended';
+      const isApproved = item.status === 'approved';
+      const isRejected = item.status === 'rejected';
+      const sub = item.submission || item;
+      const targetUserId = item.user_id || sub.user_id || sub.id;
+      const driverEmailSafe = String(item.driver_email || '').replace(/'/g, "\\'");
+      const driverNameSafe = String(item.driver_name || 'Driver').replace(/'/g, "\\'");
 
-      const dlFront = sub.dl_front_photo || sub.dlFrontPhoto || '';
-      const dlBack = sub.dl_back_photo || sub.dlBackPhoto || '';
-      const aadhaarFront = sub.aadhaar_front_photo || sub.aadhaarFrontPhoto || '';
-      const aadhaarBack = sub.aadhaar_back_photo || sub.aadhaarBackPhoto || '';
-      const rcPhoto = sub.rc_photo || sub.rcPhoto || '';
-      const driverPhoto = sub.driver_photo || sub.driverPhoto || '';
-      const vehName = sub.vehicle_name || sub.vehicleName || '';
-      const vehColor = sub.vehicle_color || sub.vehicleColor || '';
-      const vehNumber = sub.vehicle_number || sub.vehicleNumber || 'N/A';
-      const vehType = sub.vehicle_type || sub.vehicleType || 'bike';
+      const typeBadge = isVehAddition
+        ? `<span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[9px] font-black uppercase tracking-wider bg-indigo-100 text-indigo-800 border border-indigo-200">🚗 New Vehicle Addition</span>`
+        : `<span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[9px] font-black uppercase tracking-wider bg-blue-100 text-blue-800 border border-blue-200">🪪 New Driver KYC</span>`;
 
       let statusBadge = `
         <span class="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[10px] font-black bg-amber-100 text-amber-800 border border-amber-200">
@@ -8494,212 +8852,181 @@
         </span>
       `;
       if (isSuspended) {
-        statusBadge = `
-          <span class="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[10px] font-black bg-rose-600 text-white shadow-sm">
-            🔴 Suspended
-          </span>
-        `;
+        statusBadge = `<span class="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[10px] font-black bg-rose-600 text-white shadow-sm">🔴 Suspended</span>`;
       } else if (isApproved) {
-        statusBadge = `
-          <span class="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[10px] font-black bg-emerald-100 text-emerald-800 border border-emerald-200">
-            Approved ✓
-          </span>
-        `;
+        statusBadge = `<span class="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[10px] font-black bg-emerald-100 text-emerald-800 border border-emerald-200">Approved ✓</span>`;
       } else if (isRejected) {
-        statusBadge = `
-          <span class="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[10px] font-black bg-rose-100 text-rose-800 border border-rose-200">
-            Rejected ✕
-          </span>
+        statusBadge = `<span class="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[10px] font-black bg-rose-100 text-rose-800 border border-rose-200">Rejected ✕</span>`;
+      }
+
+      const auditFooter = (item.reviewed_by || item.reviewed_at) ? `
+        <div class="text-[10px] text-slate-500 font-semibold flex items-center justify-between pt-1 border-t border-slate-100">
+          <span>Reviewed by: <span class="font-mono text-slate-700">${item.reviewed_by || 'Admin'}</span></span>
+          <span>${formatQueueTimestamp(item.reviewed_at)}</span>
+        </div>
+      ` : '';
+
+      if (isVehAddition) {
+        const veh = item.vehicle || {};
+        const vehIcon = item.vehicle_type === 'car' ? '🚗' : (item.vehicle_type === 'auto' ? '🛺' : '🛵');
+        const vehPlateSafe = String(item.vehicle_number || 'Vehicle').replace(/'/g, "\\'");
+
+        return `
+          <div class="routemate-card p-5 bg-white border-2 ${isApproved ? 'border-emerald-200' : isRejected ? 'border-rose-200' : 'border-indigo-200'} shadow-sm space-y-3.5">
+            <div class="flex items-start justify-between gap-2 flex-wrap">
+              <div class="space-y-1">
+                <div class="flex items-center gap-1.5 flex-wrap">${typeBadge}${statusBadge}</div>
+                <h3 class="text-sm font-black text-slate-900 pt-0.5">${vehIcon} ${item.vehicle_name || 'Vehicle'} • <span class="font-mono">${item.vehicle_number}</span></h3>
+                <p class="text-[11px] text-slate-600 font-semibold">Driver: <strong>${item.driver_name}</strong> • ${item.driver_phone || 'No Phone'} • <span class="text-slate-400">${item.driver_email || ''}</span></p>
+                <p class="text-[10px] text-slate-400 font-semibold">Submitted: ${formatQueueTimestamp(item.submitted_at)} • Driver KYC: <span class="uppercase font-bold ${item.driver_kyc_status === 'approved' ? 'text-emerald-700' : 'text-amber-700'}">${item.driver_kyc_status || 'pending'}</span></p>
+              </div>
+            </div>
+
+            <div class="grid grid-cols-2 gap-2 p-3 bg-slate-50 rounded-2xl border border-slate-200/80 text-xs">
+              <div>
+                <span class="text-[10px] text-slate-400 uppercase font-bold block">Category & Capacity</span>
+                <span class="font-bold text-slate-900 uppercase">${item.vehicle_type || 'bike'} (${item.car_seat_capacity || 1} Seats)</span>
+              </div>
+              <div>
+                <span class="text-[10px] text-slate-400 uppercase font-bold block">Colour</span>
+                <span class="font-bold text-slate-900">${item.vehicle_color || 'Standard'}</span>
+              </div>
+              <div class="col-span-2 pt-1 border-t border-slate-200/60">
+                <span class="text-[10px] text-slate-400 uppercase font-bold block">Chassis Number</span>
+                <span class="font-mono font-bold text-slate-900">${item.vehicle_chassis || 'N/A'}</span>
+              </div>
+            </div>
+
+            <div>
+              <span class="text-[10px] font-black uppercase text-slate-400 tracking-wider block mb-1.5">Uploaded Vehicle Documents (Tap to Zoom / Inspect)</span>
+              <div class="grid grid-cols-3 gap-2 max-w-xs">
+                ${renderAdminDocThumbnail(item.rc_photo || veh.rc_photo, 'RC Doc', `Vehicle RC - ${vehPlateSafe} (${driverNameSafe})`)}
+                ${(item.insurance_photo || veh.insurance_photo) ? renderAdminDocThumbnail(item.insurance_photo || veh.insurance_photo, 'Insurance', `Insurance - ${vehPlateSafe} (${driverNameSafe})`) : ''}
+                ${(item.dl_photo || veh.dl_photo) ? renderAdminDocThumbnail(item.dl_photo || veh.dl_photo, 'Car LMV DL', `Car LMV DL - ${vehPlateSafe} (${driverNameSafe})`) : ''}
+              </div>
+            </div>
+
+            ${item.rejection_reason ? `
+              <div class="p-2.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 text-xs font-semibold">
+                Rejection Note: ${item.rejection_reason}
+              </div>
+            ` : ''}
+            ${auditFooter}
+
+            <div class="flex items-center gap-2 pt-1 border-t border-slate-100">
+              ${isApproved ? `
+                <button type="button" onclick="handleAdminVehicleDecision('${targetUserId}', '${item.vehicle_id}', 'rejected', '${driverEmailSafe}', '${vehPlateSafe}')" class="flex-1 py-2.5 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-700 text-xs font-bold border border-rose-200 transition cursor-pointer">
+                  Revoke / Reject Vehicle
+                </button>
+              ` : isRejected ? `
+                <button type="button" onclick="handleAdminVehicleDecision('${targetUserId}', '${item.vehicle_id}', 'approved', '${driverEmailSafe}', '${vehPlateSafe}')" class="flex-1 py-2.5 btn-pill-primary text-xs font-bold cursor-pointer">
+                  Approve Vehicle
+                </button>
+              ` : `
+                <button type="button" onclick="handleAdminVehicleDecision('${targetUserId}', '${item.vehicle_id}', 'rejected', '${driverEmailSafe}', '${vehPlateSafe}')" class="w-1/3 py-2.5 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 text-xs font-bold transition cursor-pointer">
+                  Reject
+                </button>
+                <button type="button" onclick="handleAdminVehicleDecision('${targetUserId}', '${item.vehicle_id}', 'approved', '${driverEmailSafe}', '${vehPlateSafe}')" class="flex-1 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-black shadow-md transition cursor-pointer">
+                  Approve Vehicle ✓
+                </button>
+              `}
+            </div>
+          </div>
         `;
       }
 
-      const formattedAadhaar = sub.aadhaar_number ? sub.aadhaar_number.replace(/(\d{4})(\d{4})(\d{4})/, '$1 $2 $3') : 'Not entered';
+      // Driver KYC Card
+      const dlFront = item.dl_front_photo || sub.dl_front_photo || '';
+      const dlBack = item.dl_back_photo || sub.dl_back_photo || '';
+      const aadhaarFront = item.aadhaar_front_photo || sub.aadhaar_front_photo || '';
+      const aadhaarBack = item.aadhaar_back_photo || sub.aadhaar_back_photo || '';
+      const rcPhoto = item.rc_photo || sub.rc_photo || '';
+      const driverPhoto = item.driver_photo || sub.driver_photo || '';
+      const formattedAadhaar = item.aadhaar_number ? String(item.aadhaar_number).replace(/(\d{4})(\d{4})(\d{4})/, '$1 $2 $3') : 'Not entered';
 
       return `
         <div class="routemate-card p-5 bg-white border border-slate-200/90 shadow-sm space-y-4">
-          <!-- Driver Profile Header -->
-          <div class="flex items-start justify-between">
+          <div class="flex items-start justify-between gap-2">
             <div class="flex items-center gap-3">
-              <div class="w-12 h-12 rounded-2xl bg-slate-100 border border-slate-200 overflow-hidden flex-shrink-0 cursor-pointer" onclick="openImageLightbox('${driverPhoto}', '${sub.driver_name || 'Driver'} Selfie')">
-                ${driverPhoto ? `<img src="${driverPhoto}" alt="Selfie" class="w-full h-full object-cover" onerror="this.onerror=null;this.parentElement.innerHTML='<div class=\\'w-full h-full flex items-center justify-center text-[9px] text-slate-400\\'>Photo</div>';" />` : `<div class="w-full h-full flex items-center justify-center text-xs font-bold text-slate-400">Photo</div>`}
+              <div class="w-12 h-12 rounded-2xl bg-slate-100 border border-slate-200 overflow-hidden flex-shrink-0 cursor-pointer" onclick="openImageLightbox('${driverPhoto}', '${driverNameSafe} Selfie')">
+                ${driverPhoto ? `<img src="${driverPhoto}" alt="Selfie" class="w-full h-full object-cover" />` : `<div class="w-full h-full flex items-center justify-center text-xs font-bold text-slate-400">Photo</div>`}
               </div>
               <div>
-                <h3 class="text-sm font-black text-slate-900">${sub.driver_name || 'Driver'}</h3>
-                <p class="text-xs text-slate-500 font-mono">${sub.driver_phone || ''}</p>
-                <p class="text-[11px] text-slate-400 truncate max-w-[180px]">${sub.driver_email || ''}</p>
+                <div class="mb-1">${typeBadge}</div>
+                <h3 class="text-sm font-black text-slate-900">${item.driver_name || 'Driver'}</h3>
+                <p class="text-xs text-slate-500 font-mono">${item.driver_phone || ''}</p>
+                <p class="text-[11px] text-slate-400 truncate max-w-[190px]">${item.driver_email || ''}</p>
+                <p class="text-[10px] text-slate-400 font-semibold mt-0.5">Submitted: ${formatQueueTimestamp(item.submitted_at)}</p>
               </div>
             </div>
             <div>${statusBadge}</div>
           </div>
 
-          <!-- Document Numbers Grid -->
           <div class="grid grid-cols-2 gap-2 p-3 bg-slate-50 rounded-2xl border border-slate-200/80 text-xs font-mono">
             <div>
               <span class="text-[10px] text-slate-400 uppercase font-sans font-bold block">Driving License</span>
-              <span class="font-bold text-slate-900 text-xs">${sub.dl_number || sub.dlNumber || 'N/A'}</span>
+              <span class="font-bold text-slate-900 text-xs">${item.dl_number || 'N/A'}</span>
             </div>
             <div>
-              <span class="text-[10px] text-slate-400 uppercase font-sans font-bold block">Vehicle Number</span>
-              <span class="font-bold text-slate-900 text-xs">${vehNumber}</span>
+              <span class="text-[10px] text-slate-400 uppercase font-sans font-bold block">Initial Vehicle</span>
+              <span class="font-bold text-slate-900 text-xs">${item.vehicle_number || 'N/A'}</span>
             </div>
             <div class="col-span-2 pt-1 border-t border-slate-200/60 flex items-center justify-between">
               <div>
-                <span class="text-[10px] text-slate-400 uppercase font-sans font-bold block">Vehicle Details</span>
-                <span class="font-bold text-slate-900 text-xs">${vehName || 'Vehicle'}${vehColor ? ` • <span class="text-blue-600 font-semibold">${vehColor}</span>` : ''}</span>
+                <span class="text-[10px] text-slate-400 uppercase font-sans font-bold block">Vehicle & Chassis</span>
+                <span class="font-bold text-slate-900 text-xs">${item.vehicle_name || 'Vehicle'}${item.vehicle_color ? ` • ${item.vehicle_color}` : ''} (${item.vehicle_chassis || 'N/A'})</span>
               </div>
-              <span class="text-[10px] font-sans font-bold text-blue-600 bg-blue-50 px-2 py-0.5 rounded-full uppercase">${vehType}</span>
-            </div>
-            <div class="col-span-2 pt-1 border-t border-slate-200/60 flex items-center justify-between">
-              <div>
-                <span class="text-[10px] text-slate-400 uppercase font-sans font-bold block">Vehicle Chassis Number</span>
-                <span class="font-bold text-slate-900 text-xs font-mono">${sub.vehicle_chassis || sub.chassis_number || (sub.vehicles && sub.vehicles[0]?.chassis_number) || 'N/A'}</span>
-              </div>
+              <span class="text-[10px] font-sans font-bold text-blue-600 bg-blue-50 px-2 py-0.5 rounded-full uppercase">${item.vehicle_type || 'bike'}</span>
             </div>
             <div class="col-span-2 pt-1 border-t border-slate-200/60 flex items-center justify-between">
               <div>
                 <span class="text-[10px] text-slate-400 uppercase font-sans font-bold block">Aadhaar ID</span>
                 <span class="font-bold text-slate-900 text-xs">${formattedAadhaar}</span>
               </div>
-            </div>
-            <div class="col-span-2 pt-1 border-t border-slate-200/60 flex items-center justify-between">
-              <div>
-                <span class="text-[10px] text-slate-400 uppercase font-sans font-bold block">Direct P2P UPI ID</span>
-                <span class="font-bold text-slate-900 text-xs font-mono">${sub.upi_id || sub.upiId || 'Not Configured'}</span>
-              </div>
               <div class="text-right">
-                <span class="text-[10px] text-slate-400 uppercase font-sans font-bold block">Driver Wallet</span>
-                <span class="font-bold text-xs ${Number(sub.wallet_balance !== undefined ? sub.wallet_balance : 100) < 0 ? 'text-rose-600' : 'text-emerald-700'}">
-                  ₹${Number(sub.wallet_balance !== undefined ? sub.wallet_balance : 100).toFixed(2)}
-                </span>
+                <span class="text-[10px] text-slate-400 uppercase font-sans font-bold block">UPI ID</span>
+                <span class="font-bold text-slate-900 text-xs">${item.upi_id || 'Not Set'}</span>
               </div>
             </div>
           </div>
 
-          <!-- Document Photos Gallery (Clickable Lightbox) -->
           <div>
-            <span class="text-[10px] font-black uppercase text-slate-400 tracking-wider block mb-1.5">Submitted Document Photos (Tap to Inspect)</span>
+            <span class="text-[10px] font-black uppercase text-slate-400 tracking-wider block mb-1.5">Submitted KYC Documents (Tap to Zoom)</span>
             <div class="grid grid-cols-5 gap-1.5">
-              <!-- DL Front -->
-              <div class="relative group aspect-square rounded-xl bg-slate-100 border border-slate-200 overflow-hidden cursor-pointer" onclick="openImageLightbox('${dlFront}', 'Driving License Front - ${sub.driver_name}')" title="DL Front">
-                ${dlFront ? `<img src="${dlFront}" alt="DL Front" class="w-full h-full object-cover group-hover:scale-105 transition" onerror="this.onerror=null;this.parentElement.innerHTML='<div class=\\'w-full h-full flex items-center justify-center text-[9px] text-slate-400\\'>DL Front</div>';" />` : `<div class="w-full h-full flex items-center justify-center text-[9px] text-slate-400">DL Front</div>`}
-                <span class="absolute bottom-0 inset-x-0 bg-slate-900/70 text-white text-[8px] font-bold text-center py-0.5">DL Front</span>
-              </div>
-
-              <!-- DL Back -->
-              <div class="relative group aspect-square rounded-xl bg-slate-100 border border-slate-200 overflow-hidden cursor-pointer" onclick="openImageLightbox('${dlBack}', 'Driving License Back - ${sub.driver_name}')" title="DL Back">
-                ${dlBack ? `<img src="${dlBack}" alt="DL Back" class="w-full h-full object-cover group-hover:scale-105 transition" onerror="this.onerror=null;this.parentElement.innerHTML='<div class=\\'w-full h-full flex items-center justify-center text-[9px] text-slate-400\\'>DL Back</div>';" />` : `<div class="w-full h-full flex items-center justify-center text-[9px] text-slate-400">DL Back</div>`}
-                <span class="absolute bottom-0 inset-x-0 bg-slate-900/70 text-white text-[8px] font-bold text-center py-0.5">DL Back</span>
-              </div>
-
-              <!-- Aadhaar Front -->
-              <div class="relative group aspect-square rounded-xl bg-slate-100 border border-slate-200 overflow-hidden cursor-pointer" onclick="openImageLightbox('${aadhaarFront}', 'Aadhaar Front - ${sub.driver_name}')" title="Aadhaar Front">
-                ${aadhaarFront ? `<img src="${aadhaarFront}" alt="Aadhaar Front" class="w-full h-full object-cover group-hover:scale-105 transition" onerror="this.onerror=null;this.parentElement.innerHTML='<div class=\\'w-full h-full flex items-center justify-center text-[9px] text-slate-400\\'>Aadhaar F</div>';" />` : `<div class="w-full h-full flex items-center justify-center text-[9px] text-slate-400">Aadhaar F</div>`}
-                <span class="absolute bottom-0 inset-x-0 bg-slate-900/70 text-white text-[8px] font-bold text-center py-0.5">Aadhaar F</span>
-              </div>
-
-              <!-- Aadhaar Back -->
-              <div class="relative group aspect-square rounded-xl bg-slate-100 border border-slate-200 overflow-hidden cursor-pointer" onclick="openImageLightbox('${aadhaarBack}', 'Aadhaar Back - ${sub.driver_name}')" title="Aadhaar Back">
-                ${aadhaarBack ? `<img src="${aadhaarBack}" alt="Aadhaar Back" class="w-full h-full object-cover group-hover:scale-105 transition" onerror="this.onerror=null;this.parentElement.innerHTML='<div class=\\'w-full h-full flex items-center justify-center text-[9px] text-slate-400\\'>Aadhaar B</div>';" />` : `<div class="w-full h-full flex items-center justify-center text-[9px] text-slate-400">Aadhaar B</div>`}
-                <span class="absolute bottom-0 inset-x-0 bg-slate-900/70 text-white text-[8px] font-bold text-center py-0.5">Aadhaar B</span>
-              </div>
-
-              <!-- Vehicle RC -->
-              <div class="relative group aspect-square rounded-xl bg-slate-100 border border-slate-200 overflow-hidden cursor-pointer" onclick="openImageLightbox('${rcPhoto}', 'Vehicle RC - ${sub.driver_name}')" title="RC Document">
-                ${rcPhoto ? `<img src="${rcPhoto}" alt="RC Photo" class="w-full h-full object-cover group-hover:scale-105 transition" onerror="this.onerror=null;this.parentElement.innerHTML='<div class=\\'w-full h-full flex items-center justify-center text-[9px] text-slate-400\\'>RC Doc</div>';" />` : `<div class="w-full h-full flex items-center justify-center text-[9px] text-slate-400">RC Photo</div>`}
-                <span class="absolute bottom-0 inset-x-0 bg-slate-900/70 text-white text-[8px] font-bold text-center py-0.5">RC Doc</span>
-              </div>
+              ${renderAdminDocThumbnail(dlFront, 'DL Front', `Driving License Front - ${driverNameSafe}`)}
+              ${renderAdminDocThumbnail(dlBack, 'DL Back', `Driving License Back - ${driverNameSafe}`)}
+              ${renderAdminDocThumbnail(aadhaarFront, 'Aadhaar F', `Aadhaar Front - ${driverNameSafe}`)}
+              ${renderAdminDocThumbnail(aadhaarBack, 'Aadhaar B', `Aadhaar Back - ${driverNameSafe}`)}
+              ${renderAdminDocThumbnail(rcPhoto, 'RC Doc', `Vehicle RC - ${driverNameSafe}`)}
             </div>
           </div>
 
-          <!-- Registered Vehicles (Multi-Vehicle Management & Review) -->
-          ${(sub.vehicles && sub.vehicles.length > 0) ? `
-            <div class="pt-3 border-t border-slate-100">
-              <div class="flex items-center justify-between mb-2">
-                <span class="text-[10px] font-black uppercase text-slate-400 tracking-wider">Registered Vehicles (${sub.vehicles.length})</span>
-              </div>
-              <div class="space-y-2">
-                ${sub.vehicles.map(v => {
-                  const isVehApproved = v.status === 'approved';
-                  const isVehRejected = v.status === 'rejected';
-                  const isVehPending = !isVehApproved && !isVehRejected;
-                  const vehIcon = v.vehicle_type === 'car' ? '🚗' : (v.vehicle_type === 'auto' ? '🛺' : '🛵');
-                  const categoryName = v.vehicle_type === 'car' ? 'Car Seat' : (v.vehicle_type === 'auto' ? 'Auto' : 'Bike');
-                  
-                  return `
-                    <div class="p-3 rounded-xl border ${isVehPending ? 'border-amber-300 bg-amber-50/50' : 'border-slate-200 bg-slate-50'} flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
-                      <div class="flex items-center gap-2.5">
-                        <span class="text-xl">${vehIcon}</span>
-                        <div>
-                          <div class="flex items-center gap-1.5 flex-wrap">
-                            <span class="font-black text-slate-900">${v.vehicle_name || categoryName}</span>
-                            ${v.vehicle_color ? `<span class="px-1.5 py-0.5 rounded font-bold bg-blue-50 text-blue-700 text-[9px] border border-blue-200">${v.vehicle_color}</span>` : ''}
-                            <span class="px-1.5 py-0.5 rounded font-mono font-bold bg-white border border-slate-200 text-slate-800 text-[10px] tracking-wide">${v.vehicle_number}</span>
-                            ${v.is_default ? `<span class="text-[9px] font-black text-blue-700 bg-blue-100 px-2 py-0.2 rounded-full">Primary</span>` : ''}
-                          </div>
-                          <div class="flex items-center gap-2.5 mt-1">
-                            ${isVehApproved ? `<span class="text-[10px] font-bold text-emerald-700">✓ Approved</span>` :
-                              isVehRejected ? `<span class="text-[10px] font-bold text-rose-600">✕ Rejected</span>` :
-                              `<span class="text-[10px] font-bold text-amber-700 flex items-center gap-1"><span class="w-1.5 h-1.5 rounded-full bg-amber-500 animate-ping"></span>Pending Admin Review</span>`}
-                            ${v.rc_photo ? `
-                              <button type="button" onclick="openImageLightbox('${v.rc_photo}', 'Vehicle RC - ${v.vehicle_number} (${sub.driver_name})')" class="text-[10px] text-blue-600 font-bold underline hover:text-blue-800 cursor-pointer">
-                                View RC Document
-                              </button>
-                            ` : ''}
-                          </div>
-                        </div>
-                      </div>
-                      <div class="flex items-center gap-1.5 self-end sm:self-center">
-                        ${isVehPending ? `
-                          <button type="button" onclick="handleAdminVehicleDecision('${sub.id || sub.user_id}', '${v.id}', 'rejected')" class="px-2.5 py-1 rounded-lg bg-rose-50 text-rose-700 border border-rose-200 hover:bg-rose-100 font-bold text-[10px] transition cursor-pointer">
-                            Reject RC
-                          </button>
-                          <button type="button" onclick="handleAdminVehicleDecision('${sub.id || sub.user_id}', '${v.id}', 'approved')" class="px-3 py-1 rounded-lg bg-emerald-600 text-white hover:bg-emerald-700 font-bold text-[10px] transition cursor-pointer shadow-sm">
-                            Approve Vehicle
-                          </button>
-                        ` : isVehApproved ? `
-                          <button type="button" onclick="handleAdminVehicleDecision('${sub.id || sub.user_id}', '${v.id}', 'rejected')" class="px-2 py-0.5 rounded-lg text-slate-500 hover:text-rose-600 text-[10px] font-semibold transition cursor-pointer">
-                            Revoke
-                          </button>
-                        ` : `
-                          <button type="button" onclick="handleAdminVehicleDecision('${sub.id || sub.user_id}', '${v.id}', 'approved')" class="px-2.5 py-1 rounded-lg bg-emerald-50 text-emerald-700 border border-emerald-200 hover:bg-emerald-100 font-bold text-[10px] transition cursor-pointer">
-                            Re-Approve
-                          </button>
-                        `}
-                      </div>
-                    </div>
-                  `;
-                }).join('')}
-              </div>
-            </div>
-          ` : ''}
-
-          <!-- Rejection Reason if any -->
-          ${sub.rejection_reason ? `
+          ${item.rejection_reason ? `
             <div class="p-2.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 text-xs font-semibold">
-              Rejection Note: ${sub.rejection_reason}
+              Rejection Note: ${item.rejection_reason}
             </div>
           ` : ''}
+          ${auditFooter}
 
-          <!-- Admin Action Buttons -->
           <div class="flex items-center gap-2 pt-2 border-t border-slate-100">
             ${isApproved ? `
-              <button type="button" onclick="handleAdminKycDecision('${sub.id || sub.user_id}', 'rejected')" class="flex-1 py-2.5 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-700 text-xs font-bold transition border border-rose-200 cursor-pointer flex items-center justify-center gap-1.5">
+              <button type="button" onclick="handleAdminKycDecision('${targetUserId}', 'rejected', '${driverEmailSafe}', '${driverNameSafe}')" class="flex-1 py-2.5 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-700 text-xs font-bold transition border border-rose-200 cursor-pointer flex items-center justify-center gap-1.5">
                 <i data-lucide="x-circle" class="w-4 h-4"></i>
                 <span>Revoke / Reject</span>
               </button>
             ` : isRejected ? `
-              <button type="button" onclick="handleAdminKycDecision('${sub.id || sub.user_id}', 'approved')" class="flex-1 py-2.5 btn-pill-primary text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer">
+              <button type="button" onclick="handleAdminKycDecision('${targetUserId}', 'approved', '${driverEmailSafe}', '${driverNameSafe}')" class="flex-1 py-2.5 btn-pill-primary text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer">
                 <i data-lucide="check-circle" class="w-4 h-4"></i>
-                <span>Re-Approve Driver</span>
+                <span>Approve Driver KYC</span>
               </button>
             ` : `
-              <button type="button" onclick="handleAdminKycDecision('${sub.id || sub.user_id}', 'rejected')" class="w-1/3 py-2.5 rounded-xl bg-slate-100 hover:bg-rose-50 hover:text-rose-700 text-slate-700 text-xs font-bold transition cursor-pointer flex items-center justify-center gap-1">
+              <button type="button" onclick="handleAdminKycDecision('${targetUserId}', 'rejected', '${driverEmailSafe}', '${driverNameSafe}')" class="w-1/3 py-2.5 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 text-xs font-bold transition cursor-pointer flex items-center justify-center gap-1">
                 <i data-lucide="x" class="w-3.5 h-3.5"></i>
                 <span>Reject</span>
               </button>
-              <button type="button" onclick="handleAdminKycDecision('${sub.id || sub.user_id}', 'approved')" class="flex-1 py-2.5 btn-pill-primary text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer shadow-md">
+              <button type="button" onclick="handleAdminKycDecision('${targetUserId}', 'approved', '${driverEmailSafe}', '${driverNameSafe}')" class="flex-1 py-2.5 btn-pill-primary text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer shadow-md">
                 <i data-lucide="check-circle" class="w-4 h-4 text-cyan-200"></i>
-                <span>Approve & Verify Driver</span>
+                <span>Approve Driver KYC</span>
               </button>
             `}
           </div>
@@ -8710,35 +9037,117 @@
     if (window.lucide) lucide.createIcons();
   }
 
-  window.handleAdminKycDecision = async function (targetId, newStatus) {
+  window.openAdminRejectionModal = function (ctx) {
+    _pendingAdminRejectContext = ctx;
+    const modal = document.getElementById('adminRejectionModal');
+    const title = document.getElementById('adminRejectModalTitle');
+    const subtitle = document.getElementById('adminRejectModalSubtitle');
+    const input = document.getElementById('adminRejectReasonInput');
+    const err = document.getElementById('adminRejectModalError');
+
+    if (title) title.textContent = ctx?.kind === 'vehicle' ? 'Reject Vehicle Addition' : 'Reject Driver KYC';
+    if (subtitle) subtitle.textContent = ctx?.label || 'Required note will be sent to the driver';
+    if (input) input.value = '';
+    if (err) {
+      err.textContent = '';
+      err.classList.add('hidden');
+    }
+    if (modal) modal.classList.remove('hidden');
+    if (window.lucide) lucide.createIcons();
+  };
+
+  window.closeAdminRejectionModal = function () {
+    _pendingAdminRejectContext = null;
+    const modal = document.getElementById('adminRejectionModal');
+    if (modal) modal.classList.add('hidden');
+  };
+
+  window.setAdminRejectPreset = function (text) {
+    const input = document.getElementById('adminRejectReasonInput');
+    if (input) input.value = text;
+  };
+
+  window.confirmAdminRejectionModal = async function () {
+    const ctx = _pendingAdminRejectContext;
+    const input = document.getElementById('adminRejectReasonInput');
+    const err = document.getElementById('adminRejectModalError');
+    const btn = document.getElementById('adminRejectConfirmBtn');
+    const reason = String(input?.value || '').trim();
+
+    if (!reason) {
+      if (err) {
+        err.textContent = 'Please enter a rejection reason so the driver knows what to fix.';
+        err.classList.remove('hidden');
+      }
+      return;
+    }
+
+    if (!ctx) return;
+    if (btn) btn.disabled = true;
+    try {
+      const adminEmail = state.currentUser?.email || 'shanthankolupula123@gmail.com';
+      if (ctx.kind === 'vehicle') {
+        await window.db.kyc.reviewDriverVehicle({
+          adminEmail,
+          userId: ctx.userId,
+          driverEmail: ctx.driverEmail || null,
+          vehicleId: ctx.vehicleId,
+          status: 'rejected',
+          rejectionReason: reason
+        });
+        showToast(`Vehicle ${ctx.plate || ''} rejected with reason sent to driver.`, 'warning');
+      } else {
+        await window.db.kyc.reviewDriverKyc({
+          id: ctx.userId,
+          userId: ctx.userId,
+          email: ctx.driverEmail || null,
+          status: 'rejected',
+          rejectionReason: reason,
+          adminEmail
+        });
+        showToast('Driver KYC rejected with reason sent to driver.', 'warning');
+      }
+      closeAdminRejectionModal();
+      await loadAdminKycSubmissions();
+    } catch (e) {
+      if (err) {
+        err.textContent = e.message || 'Failed to save rejection.';
+        err.classList.remove('hidden');
+      }
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  };
+
+  window.handleAdminKycDecision = async function (targetId, newStatus, driverEmail = '', driverName = '') {
     const user = state.currentUser;
     if (!isAuthorizedSuperAdmin(user)) {
       showToast('Unauthorized: Super Admin access required.', 'danger');
       return;
     }
-    const adminEmail = 'shanthankolupula123@gmail.com';
+    const adminEmail = user.email || 'shanthankolupula123@gmail.com';
 
-    let reason = '';
     if (newStatus === 'rejected') {
-      reason = prompt('Please specify rejection reason for the driver (e.g. Blurry DL photo, Invalid Aadhaar):');
-      if (reason === null) return; // Cancelled
-      reason = reason.trim() || 'Uploaded documents were invalid or unreadable.';
+      openAdminRejectionModal({
+        kind: 'kyc',
+        userId: targetId,
+        driverEmail,
+        label: `Driver: ${driverName || driverEmail || targetId}`
+      });
+      return;
     }
 
     try {
-      showToast(`Processing decision: ${newStatus.toUpperCase()}...`, 'info');
-
-      if (window.db?.kyc?.reviewDriverKyc) {
-        await window.db.kyc.reviewDriverKyc({
-          id: targetId,
-          userId: targetId,
-          status: newStatus,
-          rejectionReason: reason,
-          adminEmail: adminEmail
-        });
-      }
-
-      showToast(`Driver successfully ${newStatus}!`, 'success');
+      showToast(`Approving Driver KYC...`, 'info');
+      await window.db.kyc.reviewDriverKyc({
+        id: targetId,
+        userId: targetId,
+        email: driverEmail || null,
+        status: newStatus,
+        rejectionReason: null,
+        adminEmail
+      });
+      showToast(`Driver KYC approved & notification sent!`, 'success');
       await loadAdminKycSubmissions();
     } catch (err) {
       console.error('Admin decision error:', err);
@@ -8746,35 +9155,37 @@
     }
   };
 
-  window.handleAdminVehicleDecision = async function (userId, vehicleId, newStatus) {
+  window.handleAdminVehicleDecision = async function (userId, vehicleId, newStatus, driverEmail = '', plate = '') {
     const user = state.currentUser;
     if (!isAuthorizedSuperAdmin(user)) {
       showToast('Unauthorized: Super Admin access required.', 'danger');
       return;
     }
-    const adminEmail = 'shanthankolupula123@gmail.com';
+    const adminEmail = user.email || 'shanthankolupula123@gmail.com';
 
-    let rejectionReason = null;
     if (newStatus === 'rejected') {
-      rejectionReason = prompt('Please specify rejection reason for this vehicle RC (e.g. Blurry RC photo, Invalid number plate):');
-      if (rejectionReason === null) return; // Cancelled
-      rejectionReason = rejectionReason.trim() || 'Uploaded vehicle RC was invalid or unreadable.';
+      openAdminRejectionModal({
+        kind: 'vehicle',
+        userId,
+        vehicleId,
+        driverEmail,
+        plate,
+        label: `Vehicle: ${plate || vehicleId}`
+      });
+      return;
     }
 
     try {
-      showToast(`Processing vehicle decision: ${newStatus.toUpperCase()}...`, 'info');
-
-      if (window.db?.kyc?.reviewDriverVehicle) {
-        await window.db.kyc.reviewDriverVehicle({
-          adminEmail: adminEmail,
-          userId,
-          vehicleId,
-          status: newStatus,
-          rejectionReason
-        });
-      }
-
-      showToast(`Vehicle status updated to ${newStatus}!`, 'success');
+      showToast(`Approving Vehicle ${plate || ''}...`, 'info');
+      await window.db.kyc.reviewDriverVehicle({
+        adminEmail,
+        userId,
+        driverEmail: driverEmail || null,
+        vehicleId,
+        status: newStatus,
+        rejectionReason: null
+      });
+      showToast(`Vehicle ${plate || ''} approved! Ride publishing unlocked for this vehicle.`, 'success');
       await loadAdminKycSubmissions();
     } catch (err) {
       console.error('Admin vehicle decision error:', err);
@@ -9826,8 +10237,27 @@
     if (!src) return;
     const modal = document.getElementById('imageLightboxModal');
     const img = document.getElementById('lightboxImage');
+    const pdfFrame = document.getElementById('lightboxPdfFrame');
     const cap = document.getElementById('lightboxCaption');
-    if (img) img.src = src;
+    const isPdf = String(src).startsWith('data:application/pdf') || /\.pdf(\?|$)/i.test(String(src));
+
+    if (isPdf && pdfFrame) {
+      pdfFrame.src = src;
+      pdfFrame.classList.remove('hidden');
+      if (img) {
+        img.src = '';
+        img.classList.add('hidden');
+      }
+    } else {
+      if (pdfFrame) {
+        pdfFrame.src = '';
+        pdfFrame.classList.add('hidden');
+      }
+      if (img) {
+        img.src = src;
+        img.classList.remove('hidden');
+      }
+    }
     if (cap) cap.textContent = caption;
     if (modal) modal.classList.remove('hidden');
   };

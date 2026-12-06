@@ -1,6 +1,7 @@
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
+const { verifyDriverAndVehicleApproved } = require('./driver-kyc');
 
 // Load environment variables locally if present
 const envPath = path.join(process.cwd(), '.env');
@@ -225,6 +226,22 @@ module.exports = async (req, res) => {
 
       if (!driverId || !pickup || !drop || !departureDate || !departureTime) {
         return res.status(400).json({ success: false, error: 'Missing required trip scheduling parameters.' });
+      }
+
+      // Enforce Admin Approval for BOTH Driver KYC and selected Vehicle
+      const approvalCheck = await verifyDriverAndVehicleApproved({
+        userId: driverId,
+        email: body.driverEmail || body.driver_email || '',
+        vehicleNumber,
+        vehicleType
+      });
+      if (!approvalCheck.allowed) {
+        return res.status(403).json({
+          success: false,
+          kycBlocked: true,
+          code: approvalCheck.code,
+          error: approvalCheck.reason
+        });
       }
 
       const seats = Math.max(1, parseInt(totalSeats || 1, 10));

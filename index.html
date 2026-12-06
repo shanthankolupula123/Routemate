@@ -1078,9 +1078,22 @@
         </button>
       </div>
 
-      <!-- SECTION 1: DRIVER KYC APPROVALS -->
+      <!-- SECTION 1: DRIVER KYC & VEHICLE APPROVAL QUEUE -->
       <div id="adminSectionKyc" class="space-y-3">
-        <!-- Filter Tabs -->
+        <!-- Submission Type Filter (New Driver KYC vs Vehicle Addition) -->
+        <div class="flex bg-slate-100 p-1 rounded-2xl text-[11px] font-black gap-1 w-full">
+          <button type="button" onclick="setAdminQueueTypeFilter('all')" id="adminTypeBtn-all" class="flex-1 py-1.5 px-2 rounded-xl bg-white text-slate-900 shadow-sm transition cursor-pointer text-center">
+            All Queue (<span id="adminBadgeTypeAll">0</span>)
+          </button>
+          <button type="button" onclick="setAdminQueueTypeFilter('driver_kyc')" id="adminTypeBtn-driver_kyc" class="flex-1 py-1.5 px-2 rounded-xl text-slate-500 hover:text-slate-800 transition cursor-pointer text-center">
+            New Driver KYC (<span id="adminBadgeTypeKyc">0</span>)
+          </button>
+          <button type="button" onclick="setAdminQueueTypeFilter('vehicle_addition')" id="adminTypeBtn-vehicle_addition" class="flex-1 py-1.5 px-2 rounded-xl text-slate-500 hover:text-slate-800 transition cursor-pointer text-center">
+            Vehicles (<span id="adminBadgeTypeVeh">0</span>)
+          </button>
+        </div>
+
+        <!-- Status Filter Tabs -->
         <div class="flex items-center justify-between px-1">
           <div class="flex bg-slate-100 p-1 rounded-2xl text-xs font-bold gap-1 w-full justify-between">
             <button type="button" onclick="setAdminKycFilter('pending')" id="adminFilterBtn-pending" class="flex-1 py-1.5 rounded-xl bg-white text-slate-900 shadow-sm transition cursor-pointer text-center">
@@ -1479,8 +1492,18 @@
         </button>
       </div>
 
+      <!-- Rejection Alert Banner (when re-submitting a rejected vehicle) -->
+      <div id="addVehicleRejBanner" class="hidden p-3 rounded-2xl bg-rose-50 border border-rose-200 text-rose-800 text-xs space-y-1">
+        <div class="font-black flex items-center gap-1.5">
+          <i data-lucide="alert-triangle" class="w-4 h-4 text-rose-600"></i>
+          <span>Previous Vehicle Submission Rejected</span>
+        </div>
+        <p id="addVehicleRejReasonText" class="text-[11px] font-semibold"></p>
+      </div>
+
       <!-- Add Vehicle Form -->
       <form id="addVehicleForm" onsubmit="handleAddVehicleSubmit(event)" class="space-y-4">
+        <input type="hidden" id="addVehicleEditIdInput" value="" />
         <!-- Vehicle Type Selection -->
         <div>
           <label class="text-xs font-black text-slate-700 block mb-1.5">Vehicle Category <span class="text-rose-500">*</span></label>
@@ -1590,9 +1613,9 @@
 
         <!-- RC Photo Upload -->
         <div>
-          <label class="text-xs font-black text-slate-700 block mb-1">Registration Certificate (RC) Photo <span class="text-rose-500">*</span></label>
+          <label class="text-xs font-black text-slate-700 block mb-1">Registration Certificate (RC) Photo / PDF <span class="text-rose-500">*</span></label>
           <div class="border-2 border-dashed border-slate-200 rounded-2xl p-4 text-center hover:border-blue-400 transition bg-slate-50/50">
-            <input type="file" id="addVehicleRcFileInput" accept="image/*" class="hidden" onchange="handleAddVehicleRcFile(event)" />
+            <input type="file" id="addVehicleRcFileInput" accept="image/*,.pdf,application/pdf" class="hidden" onchange="handleAddVehicleRcFile(event)" />
             <div id="addVehicleRcDropzone" onclick="document.getElementById('addVehicleRcFileInput').click()" class="cursor-pointer space-y-2">
               <div id="addVehicleRcPreviewContainer" class="hidden relative inline-block">
                 <img id="addVehicleRcPreviewImg" src="" alt="RC Preview" class="h-28 rounded-xl object-contain shadow-md mx-auto" />
@@ -1602,8 +1625,26 @@
                 <div class="w-10 h-10 rounded-full bg-blue-100 text-blue-600 mx-auto flex items-center justify-center">
                   <i data-lucide="upload-cloud" class="w-5 h-5"></i>
                 </div>
-                <p class="text-xs font-bold text-slate-700">Upload Vehicle RC Photo</p>
-                <p class="text-[10px] text-slate-400">JPG, PNG up to 10MB (automatically optimized)</p>
+                <p class="text-xs font-bold text-slate-700">Upload Vehicle RC Photo or PDF</p>
+                <p class="text-[10px] text-slate-400">JPG, PNG, or PDF up to 10MB</p>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Vehicle Insurance Upload (Optional / Recommended) -->
+        <div>
+          <label class="text-xs font-black text-slate-700 block mb-1">Vehicle Insurance Policy Photo / PDF <span class="text-[10px] text-slate-400 font-semibold">(Optional)</span></label>
+          <div class="border-2 border-dashed border-slate-200 rounded-2xl p-3 text-center hover:border-blue-400 transition bg-slate-50/50">
+            <input type="file" id="addVehicleInsuranceFileInput" accept="image/*,.pdf,application/pdf" class="hidden" onchange="handleAddVehicleInsuranceFile(event)" />
+            <div id="addVehicleInsuranceDropzone" onclick="document.getElementById('addVehicleInsuranceFileInput').click()" class="cursor-pointer space-y-1.5">
+              <div id="addVehicleInsurancePreviewContainer" class="hidden relative inline-block">
+                <img id="addVehicleInsurancePreviewImg" src="" alt="Insurance Preview" class="h-20 rounded-xl object-contain shadow-md mx-auto" />
+                <span id="addVehicleInsurancePdfBadge" class="hidden px-3 py-1.5 rounded-xl bg-blue-50 text-blue-700 border border-blue-200 text-xs font-bold">PDF Attached ✓</span>
+                <span class="absolute top-1 right-1 bg-slate-900/70 text-white rounded-full p-1 text-[9px] hover:bg-rose-600 transition">Change</span>
+              </div>
+              <div id="addVehicleInsurancePrompt" class="space-y-1">
+                <p class="text-xs font-bold text-slate-600">Upload Valid Vehicle Insurance (Photo / PDF)</p>
               </div>
             </div>
           </div>
@@ -1717,6 +1758,15 @@
         <div id="kycStepBar-2" class="h-1.5 rounded-full bg-slate-200 transition-colors"></div>
         <div id="kycStepBar-3" class="h-1.5 rounded-full bg-slate-200 transition-colors"></div>
         <div id="kycStepBar-4" class="h-1.5 rounded-full bg-slate-200 transition-colors"></div>
+      </div>
+
+      <!-- Rejection Note Banner (shown when re-submitting a rejected Driver KYC) -->
+      <div id="kycModalRejBanner" class="hidden p-3 rounded-2xl bg-rose-50 border border-rose-200 text-rose-800 text-xs space-y-1">
+        <div class="font-black flex items-center gap-1.5">
+          <i data-lucide="alert-circle" class="w-4 h-4 text-rose-600"></i>
+          <span>Previous KYC Rejected — Fix & Re-Submit</span>
+        </div>
+        <p id="kycModalRejReasonText" class="text-[11px] font-semibold"></p>
       </div>
 
       <form id="driverKycForm" novalidate onsubmit="handleDriverKycFormSubmit(event)" class="space-y-4">
@@ -1944,7 +1994,7 @@
                 <label class="cursor-pointer inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold transition">
                   <i data-lucide="upload" class="w-3.5 h-3.5"></i>
                   <span>Upload RC Document</span>
-                  <input type="file" accept="image/*" onchange="handleKycFileSelect(event, 'rc_photo')" class="hidden" />
+                  <input type="file" accept="image/*,.pdf,application/pdf" onchange="handleKycFileSelect(event, 'rc_photo')" class="hidden" />
                 </label>
               </div>
             </div>
@@ -2711,6 +2761,48 @@
       </div>
       <div class="w-full max-h-[80vh] flex items-center justify-center overflow-auto rounded-2xl bg-black/50 p-2">
         <img id="lightboxImage" src="" alt="Document Preview" class="max-w-full max-h-[75vh] object-contain rounded-xl shadow-2xl" />
+        <iframe id="lightboxPdfFrame" src="" title="PDF Document Preview" class="hidden w-full h-[75vh] rounded-xl bg-white shadow-2xl"></iframe>
+      </div>
+    </div>
+  </div>
+
+  <!-- ========================================================================= -->
+  <!-- MODAL: ADMIN REJECTION REASON PROMPT (DRIVER KYC & VEHICLE ADDITION) -->
+  <!-- ========================================================================= -->
+  <div id="adminRejectionModal" class="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-sm hidden flex items-center justify-center p-4">
+    <div class="bg-white rounded-3xl max-w-md w-full p-6 shadow-2xl space-y-4 animate-in fade-in zoom-in-95 duration-150">
+      <div class="flex items-center justify-between pb-3 border-b border-slate-100">
+        <div class="flex items-center gap-2.5">
+          <div class="w-10 h-10 rounded-2xl bg-rose-50 text-rose-600 flex items-center justify-center font-black">
+            <i data-lucide="x-circle" class="w-5 h-5"></i>
+          </div>
+          <div>
+            <h3 id="adminRejectModalTitle" class="text-sm font-black text-slate-900">Reject Submission</h3>
+            <p id="adminRejectModalSubtitle" class="text-[11px] text-slate-500">Provide clear instructions for the driver</p>
+          </div>
+        </div>
+        <button type="button" onclick="closeAdminRejectionModal()" class="w-8 h-8 rounded-full bg-slate-100 hover:bg-slate-200 flex items-center justify-center text-slate-500 font-bold transition cursor-pointer">
+          ✕
+        </button>
+      </div>
+
+      <div class="space-y-2">
+        <label class="text-xs font-black text-slate-700 block">Rejection Reason <span class="text-rose-500">* Mandatory</span></label>
+        <textarea id="adminRejectReasonInput" rows="3" placeholder="e.g. Uploaded RC photo is blurry or registration number doesn't match..." class="w-full px-3.5 py-2.5 rounded-2xl border border-slate-200 bg-slate-50 text-xs font-semibold text-slate-800 focus:outline-none focus:border-rose-500 focus:bg-white transition"></textarea>
+        <div class="flex flex-wrap gap-1.5 pt-1">
+          <button type="button" onclick="setAdminRejectPreset('Driving License front/back photo is blurry or unreadable.')" class="px-2.5 py-1 rounded-full bg-slate-100 hover:bg-slate-200 text-[10px] font-bold text-slate-700 cursor-pointer">Blurry DL</button>
+          <button type="button" onclick="setAdminRejectPreset('Vehicle RC document is blurry or plate number does not match.')" class="px-2.5 py-1 rounded-full bg-slate-100 hover:bg-slate-200 text-[10px] font-bold text-slate-700 cursor-pointer">RC Mismatch</button>
+          <button type="button" onclick="setAdminRejectPreset('Aadhaar ID details are incomplete or unreadable.')" class="px-2.5 py-1 rounded-full bg-slate-100 hover:bg-slate-200 text-[10px] font-bold text-slate-700 cursor-pointer">Unreadable ID</button>
+          <button type="button" onclick="setAdminRejectPreset('Vehicle insurance / LMV Car license document missing or expired.')" class="px-2.5 py-1 rounded-full bg-slate-100 hover:bg-slate-200 text-[10px] font-bold text-slate-700 cursor-pointer">Missing License/Insurance</button>
+        </div>
+        <div id="adminRejectModalError" class="hidden p-2.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 text-xs font-bold"></div>
+      </div>
+
+      <div class="grid grid-cols-2 gap-2 pt-1">
+        <button type="button" onclick="closeAdminRejectionModal()" class="py-2.5 btn-pill-secondary text-xs">Cancel</button>
+        <button type="button" id="adminRejectConfirmBtn" onclick="confirmAdminRejectionModal()" class="py-2.5 rounded-2xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-black shadow-md transition cursor-pointer">
+          Confirm Rejection
+        </button>
       </div>
     </div>
   </div>
