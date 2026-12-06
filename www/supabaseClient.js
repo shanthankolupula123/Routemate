@@ -13,6 +13,66 @@
 
   // Lazy-loading client getter
   let supabase = null;
+  const NATIVE_PERSIST_KEYS = [
+    'routemate_supabase_auth_token',
+    'routemate_user',
+    'routemate_auth_token',
+    'routemate_driver_kyc',
+    'routemate_driver_upi'
+  ];
+
+  function getNativeAuthPlugin() {
+    try {
+      if (typeof window !== 'undefined' && window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.RoutemateAuth) {
+        return window.Capacitor.Plugins.RoutemateAuth;
+      }
+    } catch (e) {}
+    return null;
+  }
+
+  function mirrorSetNative(key, value) {
+    try {
+      const plugin = getNativeAuthPlugin();
+      if (plugin && typeof plugin.setItem === 'function' && value !== null && value !== undefined) {
+        plugin.setItem({ key: String(key), value: String(value) }).catch(() => {});
+      }
+    } catch (e) {}
+  }
+
+  function mirrorRemoveNative(key) {
+    try {
+      const plugin = getNativeAuthPlugin();
+      if (plugin && typeof plugin.removeItem === 'function') {
+        plugin.removeItem({ key: String(key) }).catch(() => {});
+      }
+    } catch (e) {}
+  }
+
+  function syncLocalAuthToNative() {
+    try {
+      const plugin = getNativeAuthPlugin();
+      if (!plugin) return;
+      NATIVE_PERSIST_KEYS.forEach((key) => {
+        try {
+          const val = window.localStorage.getItem(key);
+          if (val !== null && val !== undefined) {
+            mirrorSetNative(key, val);
+          }
+        } catch (e) {}
+      });
+    } catch (e) {}
+  }
+
+  if (typeof document !== 'undefined' && typeof window !== 'undefined' && !window._routemateNativeSyncBound) {
+    window._routemateNativeSyncBound = true;
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'hidden') {
+        syncLocalAuthToNative();
+      }
+    });
+    window.addEventListener('pagehide', syncLocalAuthToNative);
+  }
+
   function getSupabase() {
     if (!supabase && typeof window !== 'undefined' && window.supabase && typeof window.supabase.createClient === 'function') {
       try {
@@ -27,11 +87,13 @@
           setItem: function (key, value) {
             try {
               window.localStorage.setItem(key, value);
+              mirrorSetNative(key, value);
             } catch (e) {}
           },
           removeItem: function (key) {
             try {
               window.localStorage.removeItem(key);
+              mirrorRemoveNative(key);
             } catch (e) {}
           }
         };
@@ -45,7 +107,7 @@
             storage: safeStorage
           }
         });
-        console.log('✅ [SUPABASE CLIENT] Initialized with Persistent Auth & Realtime support.');
+        console.log('✅ [SUPABASE CLIENT] Initialized with Persistent Auth & Native SharedPreferences mirror.');
       } catch (e) {
         console.warn('⚠️ [SUPABASE CLIENT] Init warning:', e);
       }
@@ -298,17 +360,227 @@
       throw new Error('Invalid verification code. Please check your email and try again.');
     },
 
+    async restoreNativeStorage() {
+      const plugin = getNativeAuthPlugin();
+      if (!plugin || typeof plugin.getItem !== 'function') return false;
+      let restoredAny = false;
+      for (const key of NATIVE_PERSIST_KEYS) {
+        try {
+          const existing = window.localStorage.getItem(key);
+          const nativeRes = await plugin.getItem({ key });
+          const nativeVal = nativeRes && typeof nativeRes.value === 'string' ? nativeRes.value : null;
+          if (!existing && nativeVal) {
+            window.localStorage.setItem(key, nativeVal);
+            restoredAny = true;
+          } else if (existing && !nativeVal) {
+            mirrorSetNative(key, existing);
+          }
+        } catch (e) {
+          console.warn('Native storage sync warning for', key, e);
+        }
+      }
+      if (restoredAny) {
+        console.log('🔐 [AUTH PERSIST] Restored session keys from Android SharedPreferences.');
+      }
+      return restoredAny;
+    },
+
+    persistLocalUser(user) {
+      if (!user) return;
+      try {
+        const serialized = JSON.stringify(user);
+        window.localStorage.setItem('routemate_user', serialized);
+        mirrorSetNative('routemate_user', serialized);
+      } catch (e) {}
+    },
+
+    async handleNativeAuthCallbackUrl(callbackUrl) {
+      const client = getSupabase();
+      if (!client || !callbackUrl) return null;
+      try {
+        const parsed = new URL(callbackUrl);
+        const searchParams = parsed.searchParams;
+        const hashParams = new URLSearchParams((parsed.hash || '').replace(/^#/, ''));
+        const oauthError = searchParams.get('error_description') || searchParams.get('error') || hashParams.get('error_description') || hashParams.get('error');
+        if (oauthError) {
+          throw new Error(decodeURIComponent(oauthError));
+        }
+
+        const code = searchParams.get('code');
+        if (code && typeof client.auth.exchangeCodeForSession === 'function') {
+          const { data, error } = await client.auth.exchangeCodeForSession(code);
+          if (error) throw error;
+          syncLocalAuthToNative();
+          return data;
+        }
+
+        const accessToken = hashParams.get('access_token');
+        const refreshToken = hashParams.get('refresh_token');
+        if (accessToken && refreshToken && typeof client.auth.setSession === 'function') {
+          const { data, error } = await client.auth.setSession({
+            access_token: accessToken,
+            refresh_token: refreshToken
+          });
+          if (error) throw error;
+          syncLocalAuthToNative();
+          return data;
+        }
+        throw new Error('OAuth callback did not contain a valid session code or tokens.');
+      } catch (err) {
+        console.error('❌ [GOOGLE AUTH] Native OAuth callback error:', err);
+        throw err;
+      }
+    },
+
     /**
-     * Google OAuth Login (In-Page Popup Flow via Google Identity Services)
-     * Does NOT redirect away to avoid external callback / localhost errors
+     * Sign in via Native Android Credential Manager / Custom Tab (Capacitor) or Google Identity Services (Web)
      */
     async signInWithGoogle() {
+      const GOOGLE_WEB_CLIENT_ID = '667321797265-kcrogrinsipuk4n1c96ru71c0pocochm.apps.googleusercontent.com';
+      const NATIVE_REDIRECT_URL = 'com.routemate.app://auth-callback';
+      const nativePlugin = getNativeAuthPlugin();
+
+      const decodeJwtPayload = (jwtToken) => {
+        try {
+          const base64Url = jwtToken.split('.')[1];
+          const base64 = base64Url.replace(/-/g, '+').replace(/_/g, '/');
+          const jsonPayload = decodeURIComponent(
+            atob(base64)
+              .split('')
+              .map((c) => '%' + ('00' + c.charCodeAt(0).toString(16)).slice(-2))
+              .join('')
+          );
+          return JSON.parse(jsonPayload);
+        } catch (e) {
+          return {};
+        }
+      };
+
+      // 1. Native Android Capacitor Flow (Google Play Production & Dev Builds)
+      if (nativePlugin && typeof nativePlugin.signInWithGoogle === 'function') {
+        let nativeErr = null;
+        try {
+          console.log('🔐 [GOOGLE AUTH] Launching Android Credential Manager...');
+          const cred = await nativePlugin.signInWithGoogle({
+            serverClientId: GOOGLE_WEB_CLIENT_ID
+          });
+          if (cred && cred.idToken) {
+            const jwtClaims = decodeJwtPayload(cred.idToken);
+            const profile = {
+              email: cred.email || jwtClaims.email || '',
+              name: cred.displayName || jwtClaims.name || '',
+              picture: cred.profilePictureUri || jwtClaims.picture || '',
+              sub: jwtClaims.sub || '',
+              id_token: cred.idToken
+            };
+            if (!profile.email) {
+              throw new Error('Google Sign-In succeeded but no email address was returned.');
+            }
+            if (typeof window.handleGoogleProfileSuccess === 'function') {
+              await window.handleGoogleProfileSuccess(profile);
+            }
+            syncLocalAuthToNative();
+            return { user: profile };
+          }
+          throw new Error('Native Google Sign-In returned an empty credential.');
+        } catch (err) {
+          nativeErr = err;
+          const errCode = err?.code || '';
+          const errMsg = err?.message || String(err || 'Native Google Sign-In failed');
+          console.error('❌ [GOOGLE AUTH] Android Credential Manager failed:', { code: errCode, message: errMsg, err });
+
+          if (errCode === 'USER_CANCELLED' || /cancel/i.test(errMsg)) {
+            const cancelErr = new Error('Google sign-in was cancelled.');
+            cancelErr.code = 'USER_CANCELLED';
+            throw cancelErr;
+          }
+        }
+
+        // 1b. Native Fallback: Chrome Custom Tab OAuth via Supabase
+        const client = getSupabase();
+        if (client?.auth && typeof nativePlugin.openCustomTab === 'function') {
+          try {
+            console.log('🌐 [GOOGLE AUTH] Falling back to Chrome Custom Tab OAuth:', NATIVE_REDIRECT_URL);
+            const { data, error } = await client.auth.signInWithOAuth({
+              provider: 'google',
+              options: {
+                redirectTo: NATIVE_REDIRECT_URL,
+                skipBrowserRedirect: true,
+                queryParams: {
+                  prompt: 'select_account',
+                  access_type: 'offline'
+                }
+              }
+            });
+            if (error || !data?.url) {
+              throw new Error(error?.message || 'Could not generate Google OAuth redirect URL.');
+            }
+
+            return await new Promise((resolve, reject) => {
+              let settled = false;
+              let listenerHandle = null;
+              let timeoutId = null;
+
+              const cleanup = () => {
+                if (timeoutId) clearTimeout(timeoutId);
+                if (listenerHandle && typeof listenerHandle.remove === 'function') {
+                  try { listenerHandle.remove(); } catch (e) {}
+                }
+              };
+
+              const finishWithUrl = async (callbackUrl) => {
+                if (settled) return;
+                settled = true;
+                cleanup();
+                try {
+                  const resData = await this.handleNativeAuthCallbackUrl(callbackUrl);
+                  resolve(resData || { redirected: true });
+                } catch (cbErr) {
+                  reject(cbErr);
+                }
+              };
+
+              Promise.resolve(
+                nativePlugin.addListener('authCallback', (payload) => {
+                  if (payload?.url) finishWithUrl(payload.url);
+                })
+              ).then((handle) => {
+                listenerHandle = handle;
+              }).catch(() => {});
+
+              timeoutId = setTimeout(() => {
+                if (!settled) {
+                  settled = true;
+                  cleanup();
+                  reject(new Error(`Google sign-in timed out (${nativeErr?.message || 'No OAuth callback received'}).`));
+                }
+              }, 120000);
+
+              nativePlugin.openCustomTab({ url: data.url }).catch((tabErr) => {
+                if (!settled) {
+                  settled = true;
+                  cleanup();
+                  reject(new Error(`Native Google Sign-In failed (${nativeErr?.message || 'Credential error'}) and Custom Tab failed (${tabErr?.message || tabErr}).`));
+                }
+              });
+            });
+          } catch (customTabErr) {
+            const nativeDetail = nativeErr?.message ? `Native: ${nativeErr.message}` : '';
+            const tabDetail = customTabErr?.message ? `Browser OAuth: ${customTabErr.message}` : '';
+            console.error('❌ [GOOGLE AUTH] Native + Custom Tab OAuth failed:', nativeDetail, tabDetail);
+            throw new Error([nativeDetail, tabDetail].filter(Boolean).join(' | ') || 'Google Sign-In failed on Android.');
+          }
+        }
+
+        throw nativeErr || new Error('Native Google Sign-In failed.');
+      }
+
       return new Promise((resolve, reject) => {
-        // 1. Modern Google Identity Services tokenClient (Popup window)
+        // 2. Web Browser: Modern Google Identity Services tokenClient (Popup window)
         if (typeof google !== 'undefined' && google.accounts && google.accounts.oauth2) {
           try {
             const tokenClient = google.accounts.oauth2.initTokenClient({
-              client_id: '667321797265-kcrogrinsipuk4n1c96ru71c0pocochm.apps.googleusercontent.com',
+              client_id: GOOGLE_WEB_CLIENT_ID,
               scope: 'email profile openid',
               callback: async (tokenResponse) => {
                 if (tokenResponse && tokenResponse.access_token) {
@@ -321,17 +593,22 @@
                       if (typeof window.handleGoogleProfileSuccess === 'function') {
                         await window.handleGoogleProfileSuccess(profile);
                       }
+                      syncLocalAuthToNative();
                       return resolve({ user: profile });
                     }
                   } catch (fetchErr) {
+                    console.error('❌ [GOOGLE AUTH] Userinfo fetch failed:', fetchErr);
                     return reject(fetchErr);
                   }
                 }
                 reject(new Error('Google sign-in was cancelled.'));
               },
               error_callback: (err) => {
-                console.warn('Google tokenClient notice:', err);
-                reject(new Error(err.message || 'Google sign-in popup closed.'));
+                console.error('❌ [GOOGLE AUTH] GIS tokenClient error:', err);
+                const msg = err?.message || err?.type || 'Google sign-in popup closed.';
+                const outErr = new Error(msg);
+                if (err?.type === 'popup_closed') outErr.code = 'USER_CANCELLED';
+                reject(outErr);
               }
             });
             tokenClient.requestAccessToken({ prompt: 'select_account' });
@@ -341,7 +618,7 @@
           }
         }
 
-        // 2. Google One-Tap prompt fallback
+        // 3. Google One-Tap prompt fallback on Web
         if (typeof google !== 'undefined' && google.accounts && google.accounts.id) {
           google.accounts.id.prompt((notification) => {
             if (notification.isNotDisplayed() || notification.isSkippedMoment()) {
@@ -372,6 +649,7 @@
       } catch (e) {
         const keys = [
           'routemate_user',
+          'routemate_supabase_auth_token',
           'routemate_auth_token',
           'routemate_driver_kyc',
           'routemate_driver_upi',
@@ -383,6 +661,12 @@
         ];
         keys.forEach(k => { try { localStorage.removeItem(k); } catch (_) {} });
       }
+      try {
+        const plugin = getNativeAuthPlugin();
+        if (plugin && typeof plugin.clear === 'function') {
+          await plugin.clear();
+        }
+      } catch (e) {}
       try {
         sessionStorage.clear();
       } catch (e) {}

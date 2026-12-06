@@ -69,13 +69,17 @@
 
   <!-- Official Brand Stylesheet -->
   <link rel="stylesheet" href="styles.css?v=20261026_gis_direct_popup_v46" />
+  <style>
+    #authScreen[data-auth-checking="true"] #authStepEmail { display: none; }
+    #authScreen:not([data-auth-checking="true"]) #authSessionSplash { display: none; }
+  </style>
 </head>
 <body class="bg-slate-50 min-h-screen text-slate-800 pb-28 select-none">
 
   <!-- ========================================================================= -->
   <!-- MANDATORY AUTHENTICATION SCREEN: PASSWORDLESS 6-DIGIT OTP FLOW -->
   <!-- ========================================================================= -->
-  <div id="authScreen" class="fixed inset-0 z-50 bg-slate-50 flex items-center justify-center p-4 overflow-y-auto">
+  <div id="authScreen" data-auth-checking="true" class="fixed inset-0 z-50 bg-slate-50 flex items-center justify-center p-4 overflow-y-auto">
     <div class="max-w-sm w-full py-6 space-y-5">
       <!-- App Branding Logo & Header -->
       <div class="text-center space-y-2">
@@ -90,6 +94,12 @@
 
       <!-- Auth Card -->
       <div class="routemate-card p-6 shadow-xl space-y-4 bg-white border border-slate-200/80">
+
+        <!-- SESSION RESTORE SPLASH (shown until persistent session check finishes) -->
+        <div id="authSessionSplash" class="py-10 flex flex-col items-center justify-center space-y-3 text-center">
+          <div class="w-8 h-8 border-4 border-blue-100 border-t-blue-600 rounded-full animate-spin"></div>
+          <p class="text-xs font-bold text-slate-600">Restoring your session...</p>
+        </div>
         
         <!-- STEP 1: ENTER EMAIL & DETAILS (REQUEST OTP) -->
         <div id="authStepEmail" class="space-y-4">

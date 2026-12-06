@@ -246,9 +246,12 @@
           console.log('👤 [AUTH EVENT]:', event);
           if (session && session.user) {
             window._isUserExplicitSignOut = false;
-            // If session token refreshed and user is already active, do not interrupt UI
-            if (event === 'TOKEN_REFRESHED' && state.currentUser && (state.currentUser.id === session.user.id || (state.currentUser.email && state.currentUser.email.toLowerCase() === (session.user.email || '').toLowerCase()))) {
-              console.log('🔄 [AUTH] Token refreshed smoothly for active session:', session.user.email);
+            if (window._handlingGoogleIdTokenSignIn && event === 'SIGNED_IN') {
+              return;
+            }
+            // If session token refreshed or initial session emitted for already-unlocked user, avoid redundant UI disruption
+            if ((event === 'TOKEN_REFRESHED' || event === 'INITIAL_SESSION') && state.currentUser && (state.currentUser.id === session.user.id || (state.currentUser.email && state.currentUser.email.toLowerCase() === (session.user.email || '').toLowerCase()))) {
+              console.log('🔄 [AUTH] Session confirmed for active user:', session.user.email);
               return;
             }
 
@@ -304,10 +307,15 @@
     }
 
     // 3. Enforce Strict Mandatory Flow
-    if (sessionUser) {
-      await handleAuthUserFlow(sessionUser);
-    } else {
-      lockAppToAuthScreen();
+    try {
+      if (sessionUser) {
+        await handleAuthUserFlow(sessionUser);
+      } else {
+        lockAppToAuthScreen();
+      }
+    } finally {
+      const authEl = document.getElementById('authScreen');
+      if (authEl) authEl.removeAttribute('data-auth-checking');
     }
   }
 
@@ -398,6 +406,17 @@
         }
       }
     } catch (e) {}
+
+    // 1b. Fast-unlock on app reopen when complete session already exists locally, while refreshing DB in background
+    let unlockedEarly = false;
+    const cachedPhoneDigits = String(user.phone || '').replace(/\D/g, '');
+    const cachedProfileComplete = cachedPhoneDigits.length >= 10 && user.name && user.name !== 'User' && !user.name.includes('@');
+    if (!isNewSignIn && cachedProfileComplete) {
+      closeProfileCompletionModal();
+      state.pendingCompletionUser = null;
+      unlockAppWithUser(user, false);
+      unlockedEarly = true;
+    }
 
     // 2. Query Supabase `profiles` table using User ID or Email
     let dbProfile = null;
@@ -516,13 +535,23 @@
       }).catch(e => console.warn('Initial profile sync notice:', e));
     }
 
-    try {
-      localStorage.setItem('routemate_user', JSON.stringify(user));
-    } catch (e) {}
+    if (window.db?.auth?.persistLocalUser) {
+      window.db.auth.persistLocalUser(user);
+    } else {
+      try {
+        localStorage.setItem('routemate_user', JSON.stringify(user));
+      } catch (e) {}
+    }
 
-    closeProfileCompletionModal();
-    state.pendingCompletionUser = null;
-    unlockAppWithUser(user, isNewSignIn);
+    if (!unlockedEarly) {
+      closeProfileCompletionModal();
+      state.pendingCompletionUser = null;
+      unlockAppWithUser(user, isNewSignIn);
+    } else {
+      state.currentUser = user;
+      if (typeof updateWalletDisplays === 'function') updateWalletDisplays();
+      if (typeof renderAllUpiDisplays === 'function') renderAllUpiDisplays();
+    }
   }
 
   window.openProfileCompletionModal = function (user) {
@@ -1653,13 +1682,23 @@
     if (window.db?.getSupabase) {
       const client = window.db.getSupabase();
       if (profile.id_token && client?.auth && typeof client.auth.signInWithIdToken === 'function') {
+        window._handlingGoogleIdTokenSignIn = true;
         try {
-          const { data } = await client.auth.signInWithIdToken({
+          const { data, error } = await client.auth.signInWithIdToken({
             provider: 'google',
             token: profile.id_token
           });
-          if (data?.user) supaUser = data.user;
-        } catch (e) {}
+          if (error) {
+            console.error('❌ [GOOGLE AUTH] Supabase signInWithIdToken error:', error.message, error);
+          } else if (data?.user) {
+            supaUser = data.user;
+            console.log('✅ [GOOGLE AUTH] Supabase session persisted for Google user:', supaUser.email);
+          }
+        } catch (e) {
+          console.error('❌ [GOOGLE AUTH] Supabase signInWithIdToken exception:', e);
+        } finally {
+          window._handlingGoogleIdTokenSignIn = false;
+        }
       }
     }
 
@@ -1748,6 +1787,12 @@
       return;
     }
 
+    const errBox = document.getElementById('authEmailErrorMsg');
+    if (errBox) {
+      errBox.textContent = '';
+      errBox.classList.add('hidden');
+    }
+
     const emailVal = document.getElementById('authEmailInput')?.value?.trim();
     showToast('Connecting to Google...', 'info');
     await fallbackGoogleOAuth(emailVal);
@@ -1757,8 +1802,25 @@
     try {
       await window.db.auth.signInWithGoogle();
     } catch (err) {
-      console.warn('Google sign-in notice:', err.message);
-      if (emailVal && emailVal.includes('@')) {
+      console.error('❌ [GOOGLE AUTH] Google Sign-In failed:', err);
+      const errCode = err?.code || '';
+      const errMsg = err?.message || 'Google sign-in could not be completed.';
+
+      if (errCode === 'USER_CANCELLED' || /cancel/i.test(errMsg)) {
+        showToast('Google sign-in cancelled.', 'info');
+        return;
+      }
+
+      const errBox = document.getElementById('authEmailErrorMsg');
+      if (errBox) {
+        errBox.textContent = `Google Sign-In failed: ${errMsg}`;
+        errBox.classList.remove('hidden');
+      }
+      showToast(`Google Sign-In error: ${errMsg}`, 'danger');
+
+      // On desktop web browsers where popup is blocked and no native bridge exists, keep optional Email fallback if entered
+      const isNativeApp = Boolean(window.Capacitor?.isNativePlatform?.());
+      if (!isNativeApp && emailVal && emailVal.includes('@') && /popup|one-tap/i.test(errMsg)) {
         showToast('Sending 6-digit verification code to ' + emailVal + '...', 'info');
         try {
           await window.db.auth.sendOtp(emailVal, {
@@ -1771,9 +1833,7 @@
         } catch (sendErr) {
           showToast(sendErr.message || 'Failed to send OTP code.', 'danger');
         }
-        return;
       }
-      openGoogleSignInModal(emailVal);
     }
   }
 
@@ -10692,7 +10752,25 @@
   // BOOTSTRAP ON LOAD & REAL-TIME REVALIDATION
   // =========================================================================
   document.addEventListener('DOMContentLoaded', async () => {
+    try {
+      if (window.db?.auth?.restoreNativeStorage) {
+        await window.db.auth.restoreNativeStorage();
+      }
+      const nativePlugin = window.Capacitor?.Plugins?.RoutemateAuth;
+      if (nativePlugin && typeof nativePlugin.consumePendingAuthCallback === 'function') {
+        const pendingCb = await nativePlugin.consumePendingAuthCallback().catch(() => null);
+        if (pendingCb?.url && window.db?.auth?.handleNativeAuthCallbackUrl) {
+          await window.db.auth.handleNativeAuthCallbackUrl(pendingCb.url).catch((e) => {
+            console.error('❌ [GOOGLE AUTH] Pending OAuth callback failed:', e);
+          });
+        }
+      }
+    } catch (restoreErr) {
+      console.warn('Native auth restore notice:', restoreErr);
+    }
+
     initGoogleIdentityServices();
+    await checkAuthSession();
     loadLocationPreferences();
     calculateDistanceAndFare();
     initLiveGPS();
@@ -10700,7 +10778,6 @@
     if (window.lucide) lucide.createIcons();
 
     initMapWidget('riderInteractiveMap', 'rider');
-    await checkAuthSession();
 
     if (typeof renderAllUpiDisplays === 'function') {
       renderAllUpiDisplays();
