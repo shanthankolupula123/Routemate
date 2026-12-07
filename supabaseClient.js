@@ -18,7 +18,8 @@
     'routemate_user',
     'routemate_auth_token',
     'routemate_driver_kyc',
-    'routemate_driver_upi'
+    'routemate_driver_upi',
+    'routemate_signed_out'
   ];
 
   function getNativeAuthPlugin() {
@@ -50,6 +51,7 @@
 
   function syncLocalAuthToNative() {
     try {
+      if (typeof window !== 'undefined' && window._isUserExplicitSignOut) return;
       const plugin = getNativeAuthPlugin();
       if (!plugin) return;
       NATIVE_PERSIST_KEYS.forEach((key) => {
@@ -405,6 +407,12 @@
           const cancelErr = new Error('Google sign-in was cancelled.');
           cancelErr.code = 'USER_CANCELLED';
           throw cancelErr;
+        }
+
+        const authTs = Number(hashParams.get('auth_ts') || searchParams.get('auth_ts') || 0);
+        if (authTs > 0 && (Date.now() - authTs) > 120000) {
+          console.warn('ℹ️ [GOOGLE AUTH] Ignoring stale replayed OAuth callback intent.');
+          return null;
         }
 
         const oauthError = searchParams.get('error_description') || searchParams.get('error') || hashParams.get('error_description') || hashParams.get('error');
@@ -777,40 +785,55 @@
      * Complete Session & Local Storage Clear on Sign Out
      */
     async signOut() {
+      if (typeof window !== 'undefined') {
+        window._isUserExplicitSignOut = true;
+      }
+      // Clear local, native SharedPreferences, and session storages IMMEDIATELY before network requests
+      // so closing the app quickly after sign-out can never preserve or re-mirror old auth tokens.
+      const fallbackKeys = [
+        'routemate_user',
+        'routemate_supabase_auth_token',
+        'routemate_auth_token',
+        'routemate_driver_kyc',
+        'routemate_driver_upi',
+        'routemate_location_preferences',
+        'routemate_user_rides',
+        'routemate_activity_cleared_at',
+        'routemate_admin_authorized',
+        'routemate_active_ride'
+      ];
+      try {
+        localStorage.clear();
+      } catch (e) {}
+      fallbackKeys.forEach(k => { try { localStorage.removeItem(k); } catch (_) {} });
+      try { localStorage.setItem('routemate_signed_out', '1'); } catch (e) {}
+      try { sessionStorage.clear(); } catch (e) {}
+
+      try {
+        const plugin = getNativeAuthPlugin();
+        if (plugin) {
+          if (typeof plugin.clear === 'function') {
+            await plugin.clear();
+          } else if (typeof plugin.removeItem === 'function') {
+            await Promise.all(NATIVE_PERSIST_KEYS.map(k => plugin.removeItem({ key: k }).catch(() => {})));
+          }
+          if (typeof plugin.setItem === 'function') {
+            await plugin.setItem({ key: 'routemate_signed_out', value: '1' }).catch(() => {});
+          }
+        }
+      } catch (e) {}
+
       const client = getSupabase();
       if (client?.auth) {
         try {
-          await client.auth.signOut();
+          await Promise.race([
+            client.auth.signOut({ scope: 'local' }),
+            new Promise(res => setTimeout(res, 1500))
+          ]);
         } catch (e) {
           console.warn('Supabase client signOut warning:', e);
         }
       }
-      try {
-        localStorage.clear();
-      } catch (e) {
-        const keys = [
-          'routemate_user',
-          'routemate_supabase_auth_token',
-          'routemate_auth_token',
-          'routemate_driver_kyc',
-          'routemate_driver_upi',
-          'routemate_location_preferences',
-          'routemate_user_rides',
-          'routemate_activity_cleared_at',
-          'routemate_admin_authorized',
-          'routemate_active_ride'
-        ];
-        keys.forEach(k => { try { localStorage.removeItem(k); } catch (_) {} });
-      }
-      try {
-        const plugin = getNativeAuthPlugin();
-        if (plugin && typeof plugin.clear === 'function') {
-          await plugin.clear();
-        }
-      } catch (e) {}
-      try {
-        sessionStorage.clear();
-      } catch (e) {}
       if (typeof window !== 'undefined' && window.google?.accounts?.id?.disableAutoSelect) {
         try { window.google.accounts.id.disableAutoSelect(); } catch (e) {}
       }

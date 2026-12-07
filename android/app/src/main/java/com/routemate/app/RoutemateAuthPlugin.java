@@ -320,6 +320,7 @@ public class RoutemateAuthPlugin extends Plugin {
 
     @PluginMethod
     public void clear(PluginCall call) {
+        pendingCallbackUrl = null;
         getPrefs().edit().clear().commit();
         call.resolve();
     }

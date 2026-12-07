@@ -67,6 +67,9 @@ public class MainActivity extends BridgeActivity {
         Uri data = intent.getData();
         if (data != null && "com.routemate.app".equals(data.getScheme()) && "auth-callback".equals(data.getHost())) {
             RoutemateAuthPlugin.emitAuthCallback(data.toString());
+            // Clear consumed auth callback URI so Activity recreation / app reopen never replays an old login
+            intent.setData(null);
+            setIntent(intent);
         }
     }
 }

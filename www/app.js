@@ -239,6 +239,13 @@
   // MANDATORY SUPABASE AUTHENTICATION (PASSWORDLESS OTP FLOW)
   // =========================================================================
   async function checkAuthSession() {
+    if (localStorage.getItem('routemate_signed_out') === '1') {
+      lockAppToAuthScreen();
+      const authEl = document.getElementById('authScreen');
+      if (authEl) authEl.removeAttribute('data-auth-checking');
+      return;
+    }
+
     let sessionUser = null;
 
     // 1. Check Supabase Session via SDK
@@ -398,6 +405,12 @@
       lockAppToAuthScreen();
       return;
     }
+    window._isUserExplicitSignOut = false;
+    try { localStorage.removeItem('routemate_signed_out'); } catch (e) {}
+    try {
+      const plugin = window.Capacitor?.Plugins?.RoutemateAuth;
+      if (plugin?.removeItem) plugin.removeItem({ key: 'routemate_signed_out' }).catch(() => {});
+    } catch (e) {}
 
     // 1. Check LocalStorage cache to prefill existing fields if any
     try {
@@ -1887,33 +1900,34 @@
   }
 
   window.handleSignOut = async function () {
-    if (confirm('Are you sure you want to sign out?')) {
-      window._isUserExplicitSignOut = true;
-      showToast('Signing out...', 'info');
+    if (!confirm('Are you sure you want to sign out?')) return;
 
-      // 1. Explicitly invoke supabase.auth.signOut() and clear storages via client
-      try {
-        if (window.db?.auth?.signOut) {
-          await window.db.auth.signOut();
-        } else {
-          const client = window.getSupabase ? window.getSupabase() : null;
-          if (client?.auth?.signOut) await client.auth.signOut().catch(() => {});
-        }
-      } catch (err) {
-        console.warn('Sign-out client warning:', err);
-      }
+    window._isUserExplicitSignOut = true;
+    showToast('Signing out...', 'info');
 
-      // 2. Clear all local storage, session storage, and disable Google GIS auto-select
-      try { localStorage.clear(); } catch (e) {}
-      try { sessionStorage.clear(); } catch (e) {}
-      if (window.google?.accounts?.id?.disableAutoSelect) {
-        try { window.google.accounts.id.disableAutoSelect(); } catch (e) {}
-      }
-
-      // 3. Reset application state and lock app to clean fresh auth screen
-      lockAppToAuthScreen();
-      showToast('Signed out of Routemate', 'info');
+    // 1. Immediately clear localStorage, sessionStorage & lock UI so stale state can never be re-saved
+    try { localStorage.clear(); } catch (e) {}
+    try { localStorage.setItem('routemate_signed_out', '1'); } catch (e) {}
+    try { sessionStorage.clear(); } catch (e) {}
+    if (window.google?.accounts?.id?.disableAutoSelect) {
+      try { window.google.accounts.id.disableAutoSelect(); } catch (e) {}
     }
+
+    lockAppToAuthScreen();
+
+    // 2. Clear Supabase & native SharedPreferences asynchronously without delaying UI lock
+    try {
+      if (window.db?.auth?.signOut) {
+        await window.db.auth.signOut();
+      } else {
+        const client = window.getSupabase ? window.getSupabase() : null;
+        if (client?.auth?.signOut) await client.auth.signOut({ scope: 'local' }).catch(() => {});
+      }
+    } catch (err) {
+      console.warn('Sign-out client warning:', err);
+    }
+
+    showToast('Signed out of Routemate', 'info');
   };
 
   // =========================================================================
@@ -12013,7 +12027,7 @@
       const nativePlugin = window.Capacitor?.Plugins?.RoutemateAuth;
       if (nativePlugin && typeof nativePlugin.consumePendingAuthCallback === 'function') {
         const pendingCb = await nativePlugin.consumePendingAuthCallback().catch(() => null);
-        if (pendingCb?.url && window.db?.auth?.handleNativeAuthCallbackUrl) {
+        if (pendingCb?.url && localStorage.getItem('routemate_signed_out') !== '1' && window.db?.auth?.handleNativeAuthCallbackUrl) {
           await window.db.auth.handleNativeAuthCallbackUrl(pendingCb.url).catch((e) => {
             console.error('❌ [GOOGLE AUTH] Pending OAuth callback failed:', e);
           });
