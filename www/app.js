@@ -1804,25 +1804,31 @@
     try {
       await window.db.auth.signInWithGoogle();
     } catch (err) {
-      console.error('❌ [GOOGLE AUTH] Google Sign-In failed:', err);
-      const errCode = err?.code || '';
+      const errCode = err?.code || 'GOOGLE_AUTH_ERROR';
       const errMsg = err?.message || 'Google sign-in could not be completed.';
+      console.error('❌ [GOOGLE AUTH] Google Sign-In failed:', {
+        code: errCode,
+        message: errMsg,
+        err
+      });
 
-      if (errCode === 'USER_CANCELLED' || /cancel/i.test(errMsg)) {
-        showToast('Google sign-in cancelled.', 'info');
+      const formattedReason = `[${errCode}] ${errMsg}`;
+      const errBox = document.getElementById('authEmailErrorMsg');
+      if (errBox) {
+        errBox.textContent = `Google Sign-In failed: ${formattedReason}`;
+        errBox.classList.remove('hidden');
+      }
+
+      if (errCode === 'USER_CANCELLED') {
+        showToast('Google sign-in dismissed before completion.', 'warning');
         return;
       }
 
-      const errBox = document.getElementById('authEmailErrorMsg');
-      if (errBox) {
-        errBox.textContent = `Google Sign-In failed: ${errMsg}`;
-        errBox.classList.remove('hidden');
-      }
-      showToast(`Google Sign-In error: ${errMsg}`, 'danger');
+      showToast(`Google Sign-In error: ${formattedReason}`, 'danger');
 
       // On desktop web browsers where popup is blocked and no native bridge exists, keep optional Email fallback if entered
       const isNativeApp = Boolean(window.Capacitor?.isNativePlatform?.());
-      if (!isNativeApp && emailVal && emailVal.includes('@') && /popup|one-tap/i.test(errMsg)) {
+      if (!isNativeApp && emailVal && emailVal.includes('@') && /popup_failed_to_open|one-tap/i.test(errMsg)) {
         showToast('Sending 6-digit verification code to ' + emailVal + '...', 'info');
         try {
           await window.db.auth.sendOtp(emailVal, {

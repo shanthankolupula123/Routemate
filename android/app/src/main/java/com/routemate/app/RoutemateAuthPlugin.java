@@ -3,8 +3,13 @@ package com.routemate.app;
 import android.app.Activity;
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.content.pm.PackageInfo;
+import android.content.pm.PackageManager;
+import android.content.pm.Signature;
 import android.net.Uri;
+import android.os.Build;
 import android.os.CancellationSignal;
+import android.os.SystemClock;
 import android.util.Log;
 
 import androidx.annotation.NonNull;
@@ -28,6 +33,8 @@ import com.getcapacitor.annotation.CapacitorPlugin;
 import com.google.android.libraries.identity.googleid.GetGoogleIdOption;
 import com.google.android.libraries.identity.googleid.GetSignInWithGoogleOption;
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential;
+
+import java.security.MessageDigest;
 
 @CapacitorPlugin(name = "RoutemateAuth")
 public class RoutemateAuthPlugin extends Plugin {
@@ -62,6 +69,48 @@ public class RoutemateAuthPlugin extends Plugin {
     }
 
     @PluginMethod
+    public void getSigningInfo(PluginCall call) {
+        JSObject ret = new JSObject();
+        ret.put("packageName", getContext().getPackageName());
+        ret.put("sha1", getCertificateFingerprint("SHA-1"));
+        ret.put("sha256", getCertificateFingerprint("SHA-256"));
+        call.resolve(ret);
+    }
+
+    private String getCertificateFingerprint(String algorithm) {
+        try {
+            PackageManager pm = getContext().getPackageManager();
+            String pkg = getContext().getPackageName();
+            Signature[] sigs = null;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                PackageInfo pi = pm.getPackageInfo(pkg, PackageManager.GET_SIGNING_CERTIFICATES);
+                if (pi.signingInfo != null) {
+                    sigs = pi.signingInfo.hasMultipleSigners()
+                            ? pi.signingInfo.getApkContentsSigners()
+                            : pi.signingInfo.getSigningCertificateHistory();
+                }
+            } else {
+                @SuppressWarnings("deprecation")
+                PackageInfo pi = pm.getPackageInfo(pkg, PackageManager.GET_SIGNATURES);
+                sigs = pi.signatures;
+            }
+            if (sigs != null && sigs.length > 0) {
+                MessageDigest md = MessageDigest.getInstance(algorithm);
+                byte[] digest = md.digest(sigs[0].toByteArray());
+                StringBuilder sb = new StringBuilder();
+                for (int i = 0; i < digest.length; i++) {
+                    if (i > 0) sb.append(":");
+                    sb.append(String.format("%02X", digest[i]));
+                }
+                return sb.toString();
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "Unable to read signing certificate " + algorithm, e);
+        }
+        return "UNKNOWN";
+    }
+
+    @PluginMethod
     public void signInWithGoogle(PluginCall call) {
         final String serverClientId = call.getString("serverClientId");
         if (serverClientId == null || serverClientId.trim().isEmpty()) {
@@ -75,7 +124,9 @@ public class RoutemateAuthPlugin extends Plugin {
             return;
         }
 
-        activity.runOnUiThread(() -> requestGoogleCredential(activity, serverClientId.trim(), false, call));
+        // For explicit "Continue with Google" button taps, start with GetSignInWithGoogleOption (explicit picker UI)
+        // and fall back to GetGoogleIdOption if needed.
+        activity.runOnUiThread(() -> requestGoogleCredential(activity, serverClientId.trim(), true, call));
     }
 
     private void requestGoogleCredential(
@@ -84,6 +135,7 @@ public class RoutemateAuthPlugin extends Plugin {
             boolean useButtonFlow,
             PluginCall call
     ) {
+        final long startMs = SystemClock.elapsedRealtime();
         try {
             CredentialManager credentialManager = CredentialManager.create(activity);
             GetCredentialRequest.Builder requestBuilder = new GetCredentialRequest.Builder();
@@ -117,30 +169,52 @@ public class RoutemateAuthPlugin extends Plugin {
 
                         @Override
                         public void onError(@NonNull GetCredentialException e) {
-                            String errType = e.getType();
-                            String errMsg = e.getErrorMessage() != null
+                            long elapsedMs = SystemClock.elapsedRealtime() - startMs;
+                            String errClass = e.getClass().getSimpleName();
+                            String errType = e.getType() != null ? e.getType() : "UNKNOWN_TYPE";
+                            String rawMsg = e.getErrorMessage() != null
                                     ? e.getErrorMessage().toString()
-                                    : (e.getMessage() != null ? e.getMessage() : "Google Credential Manager error");
-                            Log.w(TAG, "CredentialManager error (" + errType + ", buttonFlow=" + useButtonFlow + "): " + errMsg);
+                                    : (e.getMessage() != null ? e.getMessage() : "No message");
+                            String sha1 = getCertificateFingerprint("SHA-1");
+                            String detail = String.format(
+                                    "%s [%s] (%dms, buttonFlow=%s, pkg=%s, sha1=%s): %s",
+                                    errClass, errType, elapsedMs, useButtonFlow, getContext().getPackageName(), sha1, rawMsg
+                            );
+                            Log.e(TAG, "CredentialManager onError: " + detail);
 
-                            if (!useButtonFlow && (e instanceof NoCredentialException)) {
-                                Log.i(TAG, "No authorized credential found; retrying with SignInWithGoogle button flow.");
-                                requestGoogleCredential(activity, serverClientId, true, call);
+                            // If explicit SignInWithGoogle button flow fails cleanly due to NoCredential / unsupported, retry GetGoogleIdOption once
+                            if (useButtonFlow && (e instanceof NoCredentialException || rawMsg.toLowerCase().contains("no credential"))) {
+                                Log.i(TAG, "SignInWithGoogle reported NoCredential; retrying with GetGoogleIdOption.");
+                                requestGoogleCredential(activity, serverClientId, false, call);
                                 return;
                             }
 
+                            // Distinguish genuine user tap dismiss vs instant/Play-Services programmatic cancel (e.g., SHA-1 mismatch or [16])
                             if (e instanceof GetCredentialCancellationException) {
-                                call.reject("Google sign-in was cancelled by user.", "USER_CANCELLED");
+                                boolean looksProgrammatic = elapsedMs < 900
+                                        || rawMsg.contains("16")
+                                        || rawMsg.contains("10")
+                                        || rawMsg.contains("28444")
+                                        || rawMsg.toLowerCase().contains("developer")
+                                        || rawMsg.toLowerCase().contains("reauth")
+                                        || rawMsg.toLowerCase().contains("whitelist")
+                                        || rawMsg.toLowerCase().contains("cannot find");
+                                String code = looksProgrammatic ? "CREDENTIAL_AUTO_CANCELLED" : "USER_CANCELLED";
+                                call.reject(detail, code);
                                 return;
                             }
 
-                            call.reject(errMsg + " [" + errType + "]", errType);
+                            call.reject(detail, errType);
                         }
                     }
             );
         } catch (Exception ex) {
             Log.e(TAG, "Unexpected CredentialManager failure", ex);
-            call.reject(ex.getMessage() != null ? ex.getMessage() : "Failed to start native Google Sign-In.", "NATIVE_INIT_ERROR", ex);
+            call.reject(
+                    "NATIVE_INIT_ERROR (" + ex.getClass().getSimpleName() + "): " + (ex.getMessage() != null ? ex.getMessage() : "Failed to start native Google Sign-In."),
+                    "NATIVE_INIT_ERROR",
+                    ex
+            );
         }
     }
 
@@ -160,10 +234,10 @@ public class RoutemateAuthPlugin extends Plugin {
                 call.resolve(ret);
             } catch (Exception e) {
                 Log.e(TAG, "Invalid Google ID token response", e);
-                call.reject("Received invalid Google ID token response: " + e.getMessage(), "INVALID_ID_TOKEN", e);
+                call.reject("INVALID_ID_TOKEN: " + e.getMessage(), "INVALID_ID_TOKEN", e);
             }
         } else {
-            call.reject("Unexpected credential type returned: " + credential.getType(), "UNEXPECTED_CREDENTIAL_TYPE");
+            call.reject("UNEXPECTED_CREDENTIAL_TYPE: " + credential.getType(), "UNEXPECTED_CREDENTIAL_TYPE");
         }
     }
 

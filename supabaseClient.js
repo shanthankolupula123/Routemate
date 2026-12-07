@@ -439,6 +439,12 @@
       const GOOGLE_WEB_CLIENT_ID = '667321797265-kcrogrinsipuk4n1c96ru71c0pocochm.apps.googleusercontent.com';
       const NATIVE_REDIRECT_URL = 'com.routemate.app://auth-callback';
       const nativePlugin = getNativeAuthPlugin();
+      const isNativeShell = Boolean(
+        typeof window !== 'undefined' && (
+          window.Capacitor?.isNativePlatform?.() ||
+          /\bwv\b/i.test(navigator.userAgent || '')
+        )
+      );
 
       const decodeJwtPayload = (jwtToken) => {
         try {
@@ -456,11 +462,28 @@
         }
       };
 
+      if (isNativeShell && (!nativePlugin || typeof nativePlugin.signInWithGoogle !== 'function')) {
+        const missingErr = new Error(
+          'Installed Android APK/AAB is missing the native RoutemateAuth plugin (likely older v1.0.0 build). Please update to Routemate v1.0.2+ or use Email OTP.'
+        );
+        missingErr.code = 'NATIVE_PLUGIN_MISSING';
+        console.error('❌ [GOOGLE AUTH] Native Android WebView detected without RoutemateAuth plugin.');
+        throw missingErr;
+      }
+
       // 1. Native Android Capacitor Flow (Google Play Production & Dev Builds)
       if (nativePlugin && typeof nativePlugin.signInWithGoogle === 'function') {
         let nativeErr = null;
+        let signingInfo = null;
         try {
-          console.log('🔐 [GOOGLE AUTH] Launching Android Credential Manager...');
+          if (typeof nativePlugin.getSigningInfo === 'function') {
+            signingInfo = await nativePlugin.getSigningInfo().catch(() => null);
+          }
+          console.log('🔐 [GOOGLE AUTH] Launching Android Credential Manager...', {
+            serverClientId: GOOGLE_WEB_CLIENT_ID,
+            packageName: signingInfo?.packageName || 'com.routemate.app',
+            sha1: signingInfo?.sha1 || 'unavailable'
+          });
           const cred = await nativePlugin.signInWithGoogle({
             serverClientId: GOOGLE_WEB_CLIENT_ID
           });
@@ -474,7 +497,7 @@
               id_token: cred.idToken
             };
             if (!profile.email) {
-              throw new Error('Google Sign-In succeeded but no email address was returned.');
+              throw new Error('Google Sign-In returned an ID token without an email claim.');
             }
             if (typeof window.handleGoogleProfileSuccess === 'function') {
               await window.handleGoogleProfileSuccess(profile);
@@ -485,18 +508,26 @@
           throw new Error('Native Google Sign-In returned an empty credential.');
         } catch (err) {
           nativeErr = err;
-          const errCode = err?.code || '';
+          const errCode = err?.code || 'CREDENTIAL_ERROR';
           const errMsg = err?.message || String(err || 'Native Google Sign-In failed');
-          console.error('❌ [GOOGLE AUTH] Android Credential Manager failed:', { code: errCode, message: errMsg, err });
+          console.error('❌ [GOOGLE AUTH] Android Credential Manager error:', {
+            code: errCode,
+            message: errMsg,
+            sha1: signingInfo?.sha1,
+            sha256: signingInfo?.sha256,
+            err
+          });
 
-          if (errCode === 'USER_CANCELLED' || /cancel/i.test(errMsg)) {
-            const cancelErr = new Error('Google sign-in was cancelled.');
-            cancelErr.code = 'USER_CANCELLED';
-            throw cancelErr;
+          // Only treat as genuine manual dismissal if Android reported slow USER_CANCELLED (>900ms, no Play Services error code)
+          const hasConfigIndicator = /\[10\]|\[16\]|\[28444\]|16:|10:|developer|whitelist|sha1=|reauth|cannot find|no credential/i.test(errMsg);
+          if (errCode === 'USER_CANCELLED' && !hasConfigIndicator) {
+            const userDismissErr = new Error(errMsg);
+            userDismissErr.code = 'USER_CANCELLED';
+            throw userDismissErr;
           }
         }
 
-        // 1b. Native Fallback: Chrome Custom Tab OAuth via Supabase
+        // 1b. Native Fallback: Chrome Custom Tab OAuth via Supabase (works even if Credential Manager SHA-1 / Play Services account sheet fails)
         const client = getSupabase();
         if (client?.auth && typeof nativePlugin.openCustomTab === 'function') {
           try {
@@ -513,16 +544,19 @@
               }
             });
             if (error || !data?.url) {
-              throw new Error(error?.message || 'Could not generate Google OAuth redirect URL.');
+              throw new Error(error?.message || 'Could not generate Supabase Google OAuth URL.');
             }
 
             return await new Promise((resolve, reject) => {
               let settled = false;
               let listenerHandle = null;
               let timeoutId = null;
+              let resumeCheckTimer = null;
 
               const cleanup = () => {
                 if (timeoutId) clearTimeout(timeoutId);
+                if (resumeCheckTimer) clearTimeout(resumeCheckTimer);
+                document.removeEventListener('visibilitychange', onVisibilityReturn);
                 if (listenerHandle && typeof listenerHandle.remove === 'function') {
                   try { listenerHandle.remove(); } catch (e) {}
                 }
@@ -540,6 +574,32 @@
                 }
               };
 
+              const onVisibilityReturn = () => {
+                if (document.visibilityState === 'visible' && !settled) {
+                  if (resumeCheckTimer) clearTimeout(resumeCheckTimer);
+                  resumeCheckTimer = setTimeout(async () => {
+                    if (settled) return;
+                    if (typeof nativePlugin.consumePendingAuthCallback === 'function') {
+                      const pending = await nativePlugin.consumePendingAuthCallback().catch(() => null);
+                      if (pending?.url) {
+                        finishWithUrl(pending.url);
+                        return;
+                      }
+                    }
+                    settled = true;
+                    cleanup();
+                    const credReason = nativeErr?.message ? `CredentialManager: ${nativeErr.message}` : '';
+                    const tabErr = new Error(
+                      `Browser OAuth closed without completing callback (${NATIVE_REDIRECT_URL}).${credReason ? ' | ' + credReason : ''}`
+                    );
+                    tabErr.code = 'OAUTH_CALLBACK_MISSING';
+                    reject(tabErr);
+                  }, 1800);
+                }
+              };
+
+              document.addEventListener('visibilitychange', onVisibilityReturn);
+
               Promise.resolve(
                 nativePlugin.addListener('authCallback', (payload) => {
                   if (payload?.url) finishWithUrl(payload.url);
@@ -552,7 +612,9 @@
                 if (!settled) {
                   settled = true;
                   cleanup();
-                  reject(new Error(`Google sign-in timed out (${nativeErr?.message || 'No OAuth callback received'}).`));
+                  const toErr = new Error(`Google sign-in timed out (${nativeErr?.message || 'No OAuth callback received'}).`);
+                  toErr.code = 'OAUTH_TIMEOUT';
+                  reject(toErr);
                 }
               }, 120000);
 
@@ -560,15 +622,19 @@
                 if (!settled) {
                   settled = true;
                   cleanup();
-                  reject(new Error(`Native Google Sign-In failed (${nativeErr?.message || 'Credential error'}) and Custom Tab failed (${tabErr?.message || tabErr}).`));
+                  const openErr = new Error(`Native CredentialManager (${nativeErr?.message || 'error'}) & Custom Tab (${tabErr?.message || tabErr}) both failed.`);
+                  openErr.code = 'CUSTOM_TAB_FAILED';
+                  reject(openErr);
                 }
               });
             });
           } catch (customTabErr) {
-            const nativeDetail = nativeErr?.message ? `Native: ${nativeErr.message}` : '';
-            const tabDetail = customTabErr?.message ? `Browser OAuth: ${customTabErr.message}` : '';
+            const nativeDetail = nativeErr?.message ? `[${nativeErr.code || 'NATIVE'}] ${nativeErr.message}` : '';
+            const tabDetail = customTabErr?.message ? `[${customTabErr.code || 'OAUTH'}] ${customTabErr.message}` : '';
             console.error('❌ [GOOGLE AUTH] Native + Custom Tab OAuth failed:', nativeDetail, tabDetail);
-            throw new Error([nativeDetail, tabDetail].filter(Boolean).join(' | ') || 'Google Sign-In failed on Android.');
+            const combined = new Error([nativeDetail, tabDetail].filter(Boolean).join(' || ') || 'Google Sign-In failed on Android.');
+            combined.code = customTabErr?.code || nativeErr?.code || 'ANDROID_GOOGLE_AUTH_FAILED';
+            throw combined;
           }
         }
 
@@ -583,6 +649,14 @@
               client_id: GOOGLE_WEB_CLIENT_ID,
               scope: 'email profile openid',
               callback: async (tokenResponse) => {
+                if (tokenResponse && tokenResponse.error) {
+                  const gisErr = new Error(
+                    `${tokenResponse.error}${tokenResponse.error_description ? ': ' + tokenResponse.error_description : ''}`
+                  );
+                  gisErr.code = 'GIS_' + String(tokenResponse.error).toUpperCase();
+                  console.error('❌ [GOOGLE AUTH] GIS token response error:', tokenResponse);
+                  return reject(gisErr);
+                }
                 if (tokenResponse && tokenResponse.access_token) {
                   try {
                     const res = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
@@ -596,18 +670,22 @@
                       syncLocalAuthToNative();
                       return resolve({ user: profile });
                     }
+                    throw new Error('Google userinfo response did not include an email.');
                   } catch (fetchErr) {
                     console.error('❌ [GOOGLE AUTH] Userinfo fetch failed:', fetchErr);
                     return reject(fetchErr);
                   }
                 }
-                reject(new Error('Google sign-in was cancelled.'));
+                const emptyErr = new Error('Google Sign-In returned without an access token.');
+                emptyErr.code = 'GIS_EMPTY_RESPONSE';
+                reject(emptyErr);
               },
               error_callback: (err) => {
-                console.error('❌ [GOOGLE AUTH] GIS tokenClient error:', err);
-                const msg = err?.message || err?.type || 'Google sign-in popup closed.';
-                const outErr = new Error(msg);
-                if (err?.type === 'popup_closed') outErr.code = 'USER_CANCELLED';
+                console.error('❌ [GOOGLE AUTH] GIS tokenClient error_callback:', err);
+                const errType = err?.type || 'unknown_error';
+                const errDetail = err?.message || (errType === 'popup_closed' ? 'Popup closed before sign-in finished' : errType);
+                const outErr = new Error(`[GIS_${errType}] ${errDetail}`);
+                outErr.code = `GIS_${String(errType).toUpperCase()}`;
                 reject(outErr);
               }
             });
@@ -622,13 +700,19 @@
         if (typeof google !== 'undefined' && google.accounts && google.accounts.id) {
           google.accounts.id.prompt((notification) => {
             if (notification.isNotDisplayed() || notification.isSkippedMoment()) {
-              reject(new Error('Google One-Tap is not displayed. Please use Email OTP.'));
+              const oneTapErr = new Error(
+                `Google One-Tap unavailable (${notification.getNotDisplayedReason?.() || notification.getSkippedReason?.() || 'skipped'}).`
+              );
+              oneTapErr.code = 'ONE_TAP_UNAVAILABLE';
+              reject(oneTapErr);
             }
           });
           return;
         }
 
-        reject(new Error('Google services initializing. Please use Email OTP.'));
+        const initErr = new Error('Google Sign-In script not loaded yet. Please check your network or use Email OTP.');
+        initErr.code = 'GIS_NOT_LOADED';
+        reject(initErr);
       });
     },
 
