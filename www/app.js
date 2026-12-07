@@ -28,9 +28,12 @@
     vehicleType: 'bike',
     seatsBooked: 1,
     distanceKm: 84,
+    routeDurationMin: 95,
     fare: 91,
     baseFare: 91,
     userGPS: null,
+    userEditedPickup: false,
+    userEditedDrop: false,
     activeRiderRequest: null,
     activeDriverTrip: null,
     activeDriverTrips: [],
@@ -47,6 +50,33 @@
     maps: {
       rider: null,
       driver: null
+    },
+    mapLayers: {
+      riderRoute: null,
+      driverRoute: null
+    },
+    routeRequestSeq: {
+      rider: 0,
+      driver: 0
+    },
+    lastLiveRouteFetch: {
+      rider: 0,
+      driver: 0
+    },
+    lastLiveDriverGPS: null,
+    mapAutoFollow: {
+      rider: true,
+      driver: true
+    },
+    programmaticCameraMove: {
+      rider: false,
+      driver: false
+    },
+    fullscreenMap: {
+      active: false,
+      mapKey: null,
+      sheetCollapsed: false,
+      closingViaPop: false
     },
     mapMarkers: {
       riderGPS: null,
@@ -840,6 +870,13 @@
     state.notifications = { items: [], filter: 'all', activeDetail: null, readIds: new Set() };
     state.rideChats = {};
     state.activeChatRideId = null;
+    state.lastLiveDriverGPS = null;
+    state.userEditedPickup = false;
+    state.userEditedDrop = false;
+    state.mapAutoFollow = { rider: true, driver: true };
+    if (state.fullscreenMap?.active && typeof closeFullscreenMap === 'function') {
+      closeFullscreenMap({ skipHistory: true });
+    }
     if (typeof stopDriverActiveTripChatSync === 'function') stopDriverActiveTripChatSync();
 
     // 2. Stop any active real-time matching or driver polling
@@ -2040,7 +2077,7 @@
     );
   };
 
-  window.applyQuickLocation = function (type) {
+  window.applyQuickLocation = async function (type) {
     const prefs = state.locationPreferences || {};
     const target = type === 'home' ? prefs.home : prefs.work;
     const label = type === 'home' ? 'Home' : 'Work / College';
@@ -2054,18 +2091,18 @@
     const dInput = document.getElementById('inputDrop');
     if (dInput) dInput.value = target;
     state.drop = target;
+    state.userEditedDrop = true;
+    state.dropCoords = null;
 
-    // Resolve coordinates if matched with known hubs
-    if (Array.isArray(TELANGANA_LOCATIONS)) {
-      const cleanTarget = target.toLowerCase();
-      const matched = TELANGANA_LOCATIONS.find(l => cleanTarget.includes(l.title.toLowerCase()) || l.title.toLowerCase().includes(cleanTarget));
-      if (matched) {
-        state.dropCoords = { lat: matched.lat, lng: matched.lng };
-      }
+    const resolved = await resolveLocationTextIfNeeded(target, 'drop');
+    if (resolved) {
+      state.dropCoords = resolved;
+    } else if (prefs[type + 'Coords'] && isValidCoords(prefs[type + 'Coords'])) {
+      state.dropCoords = toLatLng(prefs[type + 'Coords']);
     }
 
     calculateDistanceAndFare();
-    updateRouteLine(state.maps.rider, 'rider');
+    await updateRouteLine(state.maps.rider, 'rider', { fitBounds: true });
     showToast(`📍 Set Destination to ${label}: ${target}`, 'success');
   };
 
@@ -2178,17 +2215,249 @@
   // =========================================================================
   let vehicleMarkerAnimationId = null;
 
+  // =========================================================================
+  // PURE MAP, COORDINATE, OSRM ROUTING & LIVE TRACKING ENGINE
+  // =========================================================================
+  const osrmRouteCache = new Map();
+
+  function isValidCoords(c) {
+    if (!c) return false;
+    const lat = Number(c.lat);
+    const lng = Number(c.lng);
+    return Number.isFinite(lat) && Number.isFinite(lng) && !(Math.abs(lat) < 0.0001 && Math.abs(lng) < 0.0001);
+  }
+
+  function toLatLng(c) {
+    return { lat: Number(c.lat), lng: Number(c.lng) };
+  }
+
+  function haversineDistanceKm(a, b) {
+    if (!isValidCoords(a) || !isValidCoords(b)) return null;
+    const R = 6371;
+    const lat1 = Number(a.lat);
+    const lng1 = Number(a.lng);
+    const lat2 = Number(b.lat);
+    const lng2 = Number(b.lng);
+    const dLat = (lat2 - lat1) * Math.PI / 180;
+    const dLng = (lng2 - lng1) * Math.PI / 180;
+    const hav =
+      Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+      Math.cos(lat1 * Math.PI / 180) * Math.cos(lat2 * Math.PI / 180) *
+      Math.sin(dLng / 2) * Math.sin(dLng / 2);
+    return R * 2 * Math.atan2(Math.sqrt(hav), Math.sqrt(1 - hav));
+  }
+
+  function swapGeoJsonToLatLng(geoCoords) {
+    if (!Array.isArray(geoCoords)) return [];
+    const latLngs = [];
+    for (let i = 0; i < geoCoords.length; i++) {
+      const pair = geoCoords[i];
+      if (!Array.isArray(pair) || pair.length < 2) continue;
+      const lng = Number(pair[0]);
+      const lat = Number(pair[1]);
+      if (Number.isFinite(lat) && Number.isFinite(lng)) {
+        latLngs.push([lat, lng]);
+      }
+    }
+    return latLngs;
+  }
+
+  function computeBearingDeg(from, to) {
+    if (!isValidCoords(from) || !isValidCoords(to)) return 0;
+    const dist = haversineDistanceKm(from, to);
+    if (!dist || dist < 0.003) return null; // ignore jitter < 3m
+    const lat1 = Number(from.lat) * Math.PI / 180;
+    const lat2 = Number(to.lat) * Math.PI / 180;
+    const dLng = (Number(to.lng) - Number(from.lng)) * Math.PI / 180;
+    const y = Math.sin(dLng) * Math.cos(lat2);
+    const x = Math.cos(lat1) * Math.sin(lat2) - Math.sin(lat1) * Math.cos(lat2) * Math.cos(dLng);
+    const deg = (Math.atan2(y, x) * 180 / Math.PI + 360) % 360;
+    return Math.round(deg);
+  }
+
+  function resolveKnownLocationCoords(text) {
+    const raw = String(text || '').trim();
+    if (!raw) return null;
+    const lower = raw.toLowerCase();
+    if (lower === 'my live location' || lower.includes('live gps')) {
+      return isValidCoords(state.userGPS) ? toLatLng(state.userGPS) : null;
+    }
+    if (Array.isArray(TELANGANA_LOCATIONS)) {
+      const exact = TELANGANA_LOCATIONS.find(l => l.title.toLowerCase() === lower);
+      if (exact) return { lat: exact.lat, lng: exact.lng };
+      const partial = TELANGANA_LOCATIONS.find(l => {
+        const lt = l.title.toLowerCase();
+        return lower.includes(lt) || (lower.length >= 4 && lt.includes(lower));
+      });
+      if (partial) return { lat: partial.lat, lng: partial.lng };
+    }
+    return null;
+  }
+
+  async function resolveLocationTextIfNeeded(text, field) {
+    const clean = String(text || '').trim();
+    if (!clean) return null;
+
+    if (clean.toLowerCase() === 'my live location' || clean.toLowerCase().includes('live gps')) {
+      if (isValidCoords(state.userGPS)) return toLatLng(state.userGPS);
+    }
+
+    const known = resolveKnownLocationCoords(clean);
+    if (known) return known;
+
+    try {
+      const items = await fetchTelanganaSuggestions(clean);
+      if (Array.isArray(items) && items.length > 0 && isValidCoords(items[0])) {
+        return toLatLng(items[0]);
+      }
+    } catch (e) {}
+
+    return field === 'pickup' && isValidCoords(state.pickupCoords)
+      ? state.pickupCoords
+      : (field === 'drop' && isValidCoords(state.dropCoords) ? state.dropCoords : null);
+  }
+
+  async function ensurePickupDropCoords() {
+    const pText = String(document.getElementById('inputPickup')?.value || state.pickup || '').trim();
+    const dText = String(document.getElementById('inputDrop')?.value || state.drop || '').trim();
+    state.pickup = pText;
+    state.drop = dText;
+
+    if (pText.toLowerCase() === 'my live location' && isValidCoords(state.userGPS)) {
+      state.pickupCoords = toLatLng(state.userGPS);
+    } else if (!isValidCoords(state.pickupCoords)) {
+      const pResolved = await resolveLocationTextIfNeeded(pText, 'pickup');
+      if (pResolved) state.pickupCoords = pResolved;
+    }
+
+    if (!isValidCoords(state.dropCoords)) {
+      const dResolved = await resolveLocationTextIfNeeded(dText, 'drop');
+      if (dResolved) state.dropCoords = dResolved;
+    }
+  }
+
+  function clearRouteLayers(map, mapKey = 'rider') {
+    const routeLayerKey = mapKey === 'driver' ? 'driverRoute' : 'riderRoute';
+    if (state.mapLayers?.[routeLayerKey]) {
+      try { state.mapLayers[routeLayerKey].clearLayers(); } catch (e) {}
+    }
+
+    if (!map) return;
+
+    if (mapKey === 'rider') {
+      ['routeLine', 'pickup', 'drop'].forEach(k => {
+        if (state.mapMarkers[k]) {
+          try { map.removeLayer(state.mapMarkers[k]); } catch (e) {}
+          state.mapMarkers[k] = null;
+        }
+      });
+    } else {
+      ['driverRouteLine', 'driverPickup', 'driverDrop'].forEach(k => {
+        if (state.mapMarkers[k]) {
+          try { map.removeLayer(state.mapMarkers[k]); } catch (e) {}
+          state.mapMarkers[k] = null;
+        }
+      });
+    }
+  }
+
+  function ensureRouteLayerGroup(map, mapKey = 'rider') {
+    if (!map) return null;
+    const routeLayerKey = mapKey === 'driver' ? 'driverRoute' : 'riderRoute';
+    if (!state.mapLayers[routeLayerKey]) {
+      state.mapLayers[routeLayerKey] = L.layerGroup().addTo(map);
+    } else if (!map.hasLayer(state.mapLayers[routeLayerKey])) {
+      state.mapLayers[routeLayerKey].addTo(map);
+    }
+    return state.mapLayers[routeLayerKey];
+  }
+
+  async function fetchRoadRouteOSRM(origin, dest) {
+    const fallbackKm = Math.max(1, Number(((haversineDistanceKm(origin, dest) || 3) * 1.25).toFixed(1)));
+    const fallbackMin = Math.max(3, Math.round((fallbackKm / 42) * 60));
+    const fallback = {
+      coordinates: [[origin.lat, origin.lng], [dest.lat, dest.lng]],
+      distanceKm: fallbackKm,
+      durationMin: fallbackMin,
+      isFallback: true
+    };
+
+    if (!isValidCoords(origin) || !isValidCoords(dest)) return fallback;
+
+    const cacheKey = `${origin.lat.toFixed(4)},${origin.lng.toFixed(4)}->${dest.lat.toFixed(4)},${dest.lng.toFixed(4)}`;
+    const cached = osrmRouteCache.get(cacheKey);
+    if (cached && (Date.now() - cached.cachedAt) < 120000) {
+      return cached.data;
+    }
+
+    try {
+      // Strict OSRM order: longitude,latitude
+      const url = `https://router.project-osrm.org/route/v1/driving/${origin.lng},${origin.lat};${dest.lng},${dest.lat}?overview=full&geometries=geojson`;
+      const res = await fetch(url, {
+        signal: typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(4500) : undefined
+      });
+      if (!res.ok) return fallback;
+      const json = await res.json();
+      const route = Array.isArray(json?.routes) ? json.routes[0] : null;
+      const coords = swapGeoJsonToLatLng(route?.geometry?.coordinates);
+      if (!route || coords.length < 2) return fallback;
+
+      const data = {
+        coordinates: coords,
+        distanceKm: Math.max(0.2, Number((Number(route.distance || 0) / 1000).toFixed(1))),
+        durationMin: Math.max(1, Math.round(Number(route.duration || 0) / 60)),
+        isFallback: false
+      };
+
+      if (osrmRouteCache.size > 40) osrmRouteCache.clear();
+      osrmRouteCache.set(cacheKey, { data, cachedAt: Date.now() });
+      return data;
+    } catch (e) {
+      return fallback;
+    }
+  }
+
+  function updateFollowPillUI(mapKey) {
+    const showFollow = !state.mapAutoFollow[mapKey];
+    const inlinePill = document.getElementById(mapKey === 'driver' ? 'driverFollowPill' : 'riderFollowPill');
+    if (inlinePill) {
+      inlinePill.classList.toggle('hidden', !showFollow);
+    }
+    if (state.fullscreenMap?.active && state.fullscreenMap.mapKey === mapKey) {
+      const fsPill = document.getElementById('fsMapFollowPill');
+      if (fsPill) fsPill.classList.toggle('hidden', !showFollow);
+    }
+  }
+
+  function runProgrammaticCamera(mapKey, fn) {
+    state.programmaticCameraMove[mapKey] = true;
+    try { fn(); } finally {
+      setTimeout(() => { state.programmaticCameraMove[mapKey] = false; }, 380);
+    }
+  }
+
+  function createRoutePinMarker(latlng, color, popupHtml, radius = 8) {
+    return L.circleMarker([latlng.lat, latlng.lng], {
+      radius,
+      color: '#FFFFFF',
+      fillColor: color,
+      fillOpacity: 1,
+      weight: 3
+    }).bindPopup(popupHtml);
+  }
+
   function animateCommuterVehicleMarker(targetLat, targetLng, heading, vehicleType) {
     const map = state.maps.rider;
     if (!map) return;
 
     const vehIconHtml = vehicleType === 'car' ? '🚗' : (vehicleType === 'auto' ? '🛺' : '🛵');
+    let computedHeading = Number.isFinite(Number(heading)) ? Number(heading) : 0;
 
     if (!state.mapMarkers.driverVehicleMarker) {
       const customIcon = L.divIcon({
         className: 'custom-vehicle-tracker-icon',
         html: `
-          <div id="driverVehicleMarkerIcon" style="transform: rotate(${heading || 0}deg); transition: transform 0.4s ease;" class="relative w-10 h-10 flex items-center justify-center">
+          <div id="driverVehicleMarkerIcon" style="transform: rotate(${computedHeading}deg); transition: transform 0.35s ease;" class="relative w-10 h-10 flex items-center justify-center">
             <span class="absolute inset-0 rounded-full bg-blue-500/30 radar-ring"></span>
             <span class="w-8 h-8 rounded-full bg-white border-2 border-blue-600 shadow-lg flex items-center justify-center text-base">
               ${vehIconHtml}
@@ -2205,17 +2474,25 @@
       }).addTo(map);
 
       state.mapMarkers.driverVehicleMarker._currentCoords = { lat: targetLat, lng: targetLng };
+      if (state.mapAutoFollow.rider) {
+        runProgrammaticCamera('rider', () => map.panTo([targetLat, targetLng], { animate: true, duration: 0.7 }));
+      }
       return;
     }
 
     const marker = state.mapMarkers.driverVehicleMarker;
     const startCoords = marker._currentCoords || marker.getLatLng();
+    if (!heading) {
+      const inferred = computeBearingDeg(startCoords, { lat: targetLat, lng: targetLng });
+      if (inferred !== null) computedHeading = inferred;
+    }
+
     const startTime = performance.now();
-    const duration = 1200; // 1.2s smooth lerp interpolation
+    const duration = 1200;
 
     const iconEl = document.getElementById('driverVehicleMarkerIcon');
-    if (iconEl && heading !== undefined) {
-      iconEl.style.transform = `rotate(${heading}deg)`;
+    if (iconEl) {
+      iconEl.style.transform = `rotate(${computedHeading}deg)`;
     }
 
     if (vehicleMarkerAnimationId) {
@@ -2225,7 +2502,7 @@
     function step(now) {
       const elapsed = now - startTime;
       const progress = Math.min(1, elapsed / duration);
-      const ease = 1 - Math.pow(1 - progress, 3); // cubic ease out
+      const ease = 1 - Math.pow(1 - progress, 3);
 
       const currentLat = startCoords.lat + (targetLat - startCoords.lat) * ease;
       const currentLng = startCoords.lng + (targetLng - startCoords.lng) * ease;
@@ -2241,29 +2518,68 @@
     }
 
     vehicleMarkerAnimationId = requestAnimationFrame(step);
+
+    if (state.mapAutoFollow.rider) {
+      runProgrammaticCamera('rider', () => map.panTo([targetLat, targetLng], { animate: true, duration: 0.8 }));
+    }
   }
 
-  window.handleLiveDriverGpsUpdate = function (payload) {
-    if (!payload || !payload.lat || !payload.lng) return;
+  window.handleLiveDriverGpsUpdate = async function (payload) {
+    if (!payload || !isValidCoords(payload)) return;
     const req = state.activeRiderRequest;
     if (!req) return;
-
     if (!['driver_accepted', 'accepted', 'ride_started'].includes(req.status)) return;
 
-    animateCommuterVehicleMarker(payload.lat, payload.lng, payload.heading || 0, req.vehicleType || 'bike');
+    const driverPos = toLatLng(payload);
+    state.lastLiveDriverGPS = { ...driverPos, heading: Number(payload.heading || 0), speed: Number(payload.speed || 0), updatedAt: Date.now() };
+    animateCommuterVehicleMarker(driverPos.lat, driverPos.lng, payload.heading || 0, req.vehicleType || 'bike');
 
-    const targetLat = (req.status === 'ride_started') ? (req.dropLat || 17.7265) : (req.pickupLat || 17.4018);
-    const targetLng = (req.status === 'ride_started') ? (req.dropLng || 79.1554) : (req.pickupLng || 78.5602);
+    const isStarted = req.status === 'ride_started';
+    const targetLat = isStarted
+      ? Number(req.dropLat || state.dropCoords?.lat)
+      : Number(req.pickupLat || state.pickupCoords?.lat);
+    const targetLng = isStarted
+      ? Number(req.dropLng || state.dropCoords?.lng)
+      : Number(req.pickupLng || state.pickupCoords?.lng);
 
-    const distKm = calculateProximityKm(payload.lat, payload.lng, targetLat, targetLng);
+    if (!isValidCoords({ lat: targetLat, lng: targetLng })) return;
+    const target = { lat: targetLat, lng: targetLng };
+
+    // Refresh live remaining OSRM route cleanly (throttled every 8s)
+    const now = Date.now();
+    let distKm = haversineDistanceKm(driverPos, target);
+    let etaMin = null;
+    if ((now - (state.lastLiveRouteFetch.rider || 0)) >= 8000) {
+      state.lastLiveRouteFetch.rider = now;
+      const routeData = await updateRouteLine(state.maps.rider, 'rider', {
+        fitBounds: false,
+        overrideOrigin: driverPos,
+        overrideDest: target,
+        preserveFareDistance: true
+      });
+      if (routeData) {
+        distKm = routeData.distanceKm;
+        etaMin = routeData.durationMin;
+      }
+    }
+
     if (distKm !== null) {
-      const speedKmh = payload.speed ? (payload.speed * 3.6) : 35;
-      const etaMin = Math.max(1, Math.round((distKm / speedKmh) * 60));
+      const speedKmh = payload.speed ? Math.max(12, payload.speed * 3.6) : 35;
+      if (!etaMin) etaMin = Math.max(1, Math.round((distKm / speedKmh) * 60));
+
+      state.liveTrackingSummary = {
+        distKm: Number(distKm).toFixed(1),
+        etaMin,
+        stageLabel: isStarted ? 'Destination in' : 'Pickup in'
+      };
 
       const etaEl = document.getElementById('riderLiveEtaDisplay');
       if (etaEl) {
-        const stageLabel = (req.status === 'ride_started') ? 'Destination in' : 'Pickup in';
-        etaEl.innerHTML = `<span class="flex items-center gap-1.5"><span class="w-2 h-2 rounded-full bg-emerald-400 animate-ping"></span><span>${stageLabel} <strong>~${etaMin} min</strong> (${distKm.toFixed(1)} km)</span></span><span class="font-mono text-[10px] text-white/80">Live GPS</span>`;
+        etaEl.innerHTML = `<span class="flex items-center gap-1.5"><span class="w-2 h-2 rounded-full bg-emerald-400 animate-ping"></span><span>${state.liveTrackingSummary.stageLabel} <strong>~${etaMin} min</strong> (${state.liveTrackingSummary.distKm} km)</span></span><span class="font-mono text-[10px] text-white/80">Live GPS</span>`;
+      }
+
+      if (state.fullscreenMap?.active && state.fullscreenMap.mapKey === 'rider') {
+        updateFullscreenMapSummary();
       }
     }
   };
@@ -2274,10 +2590,55 @@
     navigator.geolocation.watchPosition(
       (pos) => {
         const { latitude, longitude, accuracy, heading, speed } = pos.coords;
-        state.userGPS = { lat: latitude, lng: longitude, accuracy, heading: heading || 0, speed: speed || 0 };
+        const prevGPS = state.userGPS;
+        const nextPos = { lat: latitude, lng: longitude };
+        let effectiveHeading = Number.isFinite(Number(heading)) ? Number(heading) : 0;
+        if (!effectiveHeading && prevGPS) {
+          const inferred = computeBearingDeg(prevGPS, nextPos);
+          if (inferred !== null) effectiveHeading = inferred;
+        }
+
+        const isFirstGpsFix = !prevGPS;
+        state.userGPS = { lat: latitude, lng: longitude, accuracy, heading: effectiveHeading, speed: speed || 0 };
         updateUserGPSMarker(latitude, longitude);
 
-        // Broadcast driver GPS coordinates in real-time across WebSockets
+        // Keep Pickup synced to real live GPS if autoGps is on and user hasn't picked a manual origin
+        const shouldAutoBindPickup = !state.activeRiderRequest && (
+          state.pickup === 'My Live Location' ||
+          (isFirstGpsFix && !state.userEditedPickup && state.locationPreferences?.autoGps !== false)
+        );
+
+        if (shouldAutoBindPickup) {
+          const movedKm = prevGPS ? (haversineDistanceKm(prevGPS, nextPos) || 0) : 999;
+          if (isFirstGpsFix || movedKm >= 0.05) {
+            state.pickup = 'My Live Location';
+            state.pickupCoords = toLatLng(nextPos);
+            const pInput = document.getElementById('inputPickup');
+            if (pInput) pInput.value = 'My Live Location';
+            calculateDistanceAndFare();
+            if (state.maps.rider) {
+              updateRouteLine(state.maps.rider, 'rider', { fitBounds: isFirstGpsFix });
+            }
+          }
+        }
+
+        // Smooth auto-follow on driver GPS map during active trip
+        if (state.mode === 'driver' && state.maps.driver && state.mapAutoFollow.driver && (state.activeDriverTrip || (state.activeDriverTrips && state.activeDriverTrips.length > 0))) {
+          runProgrammaticCamera('driver', () => {
+            state.maps.driver.panTo([latitude, longitude], { animate: true, duration: 0.7 });
+          });
+        }
+
+        // Refresh driver live route cleanly (throttled every 8s when trip active)
+        if ((state.activeDriverTrip || (state.activeDriverTrips && state.activeDriverTrips.length > 0)) && state.maps.driver) {
+          const now = Date.now();
+          if ((now - (state.lastLiveRouteFetch.driver || 0)) >= 8000) {
+            state.lastLiveRouteFetch.driver = now;
+            updateRouteLine(state.maps.driver, 'driver', { fitBounds: false });
+          }
+        }
+
+        // Broadcast driver GPS coordinates cleanly (throttled in supabaseClient)
         if (state.currentUser && (state.driverOnline || (state.activeDriverTrips && state.activeDriverTrips.length > 0) || state.activeDriverTrip)) {
           const tripIds = (state.activeDriverTrips || []).map(t => t.id);
           if (state.activeDriverTrip && !tripIds.includes(state.activeDriverTrip.id)) {
@@ -2291,7 +2652,7 @@
       (err) => {
         console.warn('GPS location notice:', err.message);
       },
-      { enableHighAccuracy: true, maximumAge: 10000, timeout: 15000 }
+      { enableHighAccuracy: true, maximumAge: 5000, timeout: 15000 }
     );
   }
 
@@ -2338,34 +2699,61 @@
     const targetMap = activeMode === 'driver' ? state.maps.driver : state.maps.rider;
 
     const centerTarget = (lat, lng) => {
-      state.userGPS = { lat, lng };
+      state.userGPS = { ...(state.userGPS || {}), lat, lng };
+      state.mapAutoFollow[activeMode] = true;
+      updateFollowPillUI(activeMode);
       updateUserGPSMarker(lat, lng);
+
+      if (activeMode === 'rider' && state.pickup === 'My Live Location' && !state.activeRiderRequest) {
+        state.pickupCoords = { lat, lng };
+        calculateDistanceAndFare();
+        updateRouteLine(state.maps.rider, 'rider', { fitBounds: true });
+      }
+
       if (targetMap) {
-        targetMap.flyTo([lat, lng], 14, { duration: 1.2 });
+        runProgrammaticCamera(activeMode, () => targetMap.flyTo([lat, lng], 14, { duration: 1.0 }));
       }
       showToast(activeMode === 'driver' ? '🛵 Centered Driver Map on your live GPS location!' : '📍 Centered on your live GPS location!', 'success');
     };
 
-    if (state.userGPS) {
+    if (isValidCoords(state.userGPS)) {
       centerTarget(state.userGPS.lat, state.userGPS.lng);
+    } else if (navigator.geolocation) {
+      showToast('Acquiring live GPS coordinates...', 'info');
+      navigator.geolocation.getCurrentPosition(
+        (pos) => {
+          const { latitude, longitude } = pos.coords;
+          centerTarget(latitude, longitude);
+        },
+        (err) => {
+          console.warn('GPS location error:', err);
+          centerTarget(17.4018, 78.5602);
+          showToast('Could not acquire GPS. Centered on Uppal, Hyderabad.', 'warning');
+        },
+        { enableHighAccuracy: true, timeout: 10000, maximumAge: 30000 }
+      );
     } else {
-      if (navigator.geolocation) {
-        showToast('Acquiring live GPS coordinates...', 'info');
-        navigator.geolocation.getCurrentPosition(
-          (pos) => {
-            const { latitude, longitude } = pos.coords;
-            centerTarget(latitude, longitude);
-          },
-          (err) => {
-            console.warn('GPS location error:', err);
-            centerTarget(17.4018, 78.5602);
-            showToast('Could not acquire GPS. Centered on Uppal, Hyderabad.', 'warning');
-          },
-          { enableHighAccuracy: true, timeout: 10000, maximumAge: 30000 }
-        );
-      } else {
-        showToast('Geolocation is not supported by your browser.', 'warning');
-      }
+      showToast('Geolocation is not supported by your browser.', 'warning');
+    }
+  };
+
+  window.resumeMapAutoFollow = function (preferredKey) {
+    const mapKey = preferredKey || state.fullscreenMap?.mapKey || state.mode || 'rider';
+    state.mapAutoFollow[mapKey] = true;
+    updateFollowPillUI(mapKey);
+
+    const map = mapKey === 'driver' ? state.maps.driver : state.maps.rider;
+    if (!map) return;
+
+    const target = (mapKey === 'rider' && state.lastLiveDriverGPS && isValidCoords(state.lastLiveDriverGPS))
+      ? state.lastLiveDriverGPS
+      : (isValidCoords(state.userGPS) ? state.userGPS : null);
+
+    if (target) {
+      runProgrammaticCamera(mapKey, () => map.flyTo([target.lat, target.lng], Math.max(map.getZoom() || 13, 14), { duration: 0.7 }));
+      showToast('📍 Resumed live location tracking', 'info');
+    } else {
+      updateRouteLine(map, mapKey, { fitBounds: true });
     }
   };
 
@@ -2377,9 +2765,7 @@
       setTimeout(() => {
         try {
           state.maps[mapKey].invalidateSize();
-          if (mapKey === 'rider') {
-            updateRouteLine(state.maps.rider, 'rider');
-          }
+          updateRouteLine(state.maps[mapKey], mapKey, { fitBounds: true });
         } catch (e) {}
       }, 100);
       return;
@@ -2395,7 +2781,6 @@
         attributionControl: false
       }).setView([17.5500, 78.8500], 10);
 
-      // Clean Standard OpenStreetMap (Free, No API Key, No Watermark)
       L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
         maxZoom: 19,
         subdomains: ['a', 'b', 'c']
@@ -2407,10 +2792,21 @@
         }
       });
 
-      state.maps[mapKey] = map;
-      renderCorridorOnMap(map, mapKey);
+      // Smart camera pause on manual pan or zoom so we never fight the user
+      map.on('dragstart zoomstart', () => {
+        if (state.programmaticCameraMove[mapKey]) return;
+        const hasLiveTrack = (mapKey === 'rider' && state.activeRiderRequest && ['driver_accepted', 'accepted', 'ride_started'].includes(state.activeRiderRequest.status))
+          || (mapKey === 'driver' && (state.activeDriverTrip || (state.activeDriverTrips && state.activeDriverTrips.length > 0)));
+        if (hasLiveTrack || state.fullscreenMap?.active) {
+          state.mapAutoFollow[mapKey] = false;
+          updateFollowPillUI(mapKey);
+        }
+      });
 
-      if (state.userGPS) {
+      state.maps[mapKey] = map;
+      ensureRouteLayerGroup(map, mapKey);
+
+      if (isValidCoords(state.userGPS)) {
         updateUserGPSMarker(state.userGPS.lat, state.userGPS.lng);
       }
 
@@ -2420,9 +2816,7 @@
 
       setTimeout(() => {
         map.invalidateSize();
-        if (mapKey === 'rider') {
-          updateRouteLine(map, 'rider');
-        }
+        updateRouteLine(map, mapKey, { fitBounds: true });
       }, 200);
     } catch (e) {
       console.warn('Map initialization note:', e);
@@ -2431,111 +2825,432 @@
 
   function renderCorridorOnMap(map, mapKey) {
     if (!map) return;
+    // Legacy corridor ghost polyline intentionally removed so only ONE active route renders cleanly.
+    updateRouteLine(map, mapKey, { fitBounds: true });
+  }
 
-    const coords = CORRIDOR_STOPS.map(s => [s.lat, s.lng]);
+  async function updateRouteLine(map, mapKey = 'rider', options = {}) {
+    if (!map) return null;
+    const {
+      fitBounds = true,
+      overrideOrigin = null,
+      overrideDest = null,
+      preserveFareDistance = false
+    } = options;
 
-    // Corridor dashed polyline
-    L.polyline(coords, {
-      color: mapKey === 'driver' ? '#10B981' : '#0052CC',
-      weight: 4,
-      opacity: 0.75,
-      dashArray: '8, 8'
-    }).addTo(map);
+    const reqSeq = ++state.routeRequestSeq[mapKey];
+    const layerGroup = ensureRouteLayerGroup(map, mapKey);
 
-    // Stop markers
-    CORRIDOR_STOPS.forEach(stop => {
-      L.circleMarker([stop.lat, stop.lng], {
-        radius: 5,
-        color: mapKey === 'driver' ? '#10B981' : '#0052CC',
-        fillColor: '#FFFFFF',
-        fillOpacity: 1,
-        weight: 2
-      }).addTo(map).bindPopup(`<b>${stop.name}</b><br>NH163 Corridor Hub`);
+    // Strictly clear ALL previous route lines & pins before drawing new route
+    clearRouteLayers(map, mapKey);
+
+    let origin = null;
+    let dest = null;
+    let originLabel = '';
+    let destLabel = '';
+    let lineColor = '#0A84FF';
+
+    if (mapKey === 'rider') {
+      const req = state.activeRiderRequest;
+      const isLiveActive = req && ['driver_accepted', 'accepted', 'ride_started'].includes(req.status);
+
+      if (isValidCoords(overrideOrigin) && isValidCoords(overrideDest)) {
+        origin = toLatLng(overrideOrigin);
+        dest = toLatLng(overrideDest);
+        originLabel = 'Live Driver';
+        destLabel = req?.status === 'ride_started' ? (req.drop || state.drop) : (req?.pickup || state.pickup);
+        lineColor = req?.status === 'ride_started' ? '#06B6D4' : '#10B981';
+      } else if (isLiveActive) {
+        const isStarted = req.status === 'ride_started';
+        const pLatLng = isValidCoords({ lat: req.pickupLat, lng: req.pickupLng }) ? toLatLng({ lat: req.pickupLat, lng: req.pickupLng }) : state.pickupCoords;
+        const dLatLng = isValidCoords({ lat: req.dropLat, lng: req.dropLng }) ? toLatLng({ lat: req.dropLat, lng: req.dropLng }) : state.dropCoords;
+
+        if (isValidCoords(state.lastLiveDriverGPS)) {
+          origin = toLatLng(state.lastLiveDriverGPS);
+          dest = isStarted ? dLatLng : pLatLng;
+          originLabel = 'Driver Location';
+          destLabel = isStarted ? (req.drop || 'Destination') : (req.pickup || 'Pickup');
+          lineColor = isStarted ? '#06B6D4' : '#10B981';
+        } else {
+          origin = pLatLng;
+          dest = dLatLng;
+          originLabel = req.pickup || state.pickup;
+          destLabel = req.drop || state.drop;
+        }
+      } else {
+        origin = isValidCoords(state.pickupCoords) ? toLatLng(state.pickupCoords) : null;
+        dest = isValidCoords(state.dropCoords) ? toLatLng(state.dropCoords) : null;
+        originLabel = state.pickup || 'Pickup';
+        destLabel = state.drop || 'Destination';
+      }
+    } else if (mapKey === 'driver') {
+      const trip = state.activeDriverTrip || (state.activeDriverTrips && state.activeDriverTrips[0]) || null;
+      if (trip) {
+        const isStarted = trip.status === 'ride_started';
+        const tripPickup = isValidCoords({ lat: trip.pickupLat, lng: trip.pickupLng })
+          ? toLatLng({ lat: trip.pickupLat, lng: trip.pickupLng }) : null;
+        const tripDrop = isValidCoords({ lat: trip.dropLat, lng: trip.dropLng })
+          ? toLatLng({ lat: trip.dropLat, lng: trip.dropLng }) : null;
+
+        origin = isValidCoords(state.userGPS) ? toLatLng(state.userGPS) : tripPickup;
+        dest = isStarted ? tripDrop : tripPickup;
+        originLabel = isValidCoords(state.userGPS) ? 'Your Live GPS' : (trip.pickup || 'Pickup');
+        destLabel = isStarted ? (trip.drop || trip.drop_location || 'Destination') : (trip.pickup || 'Pickup');
+        lineColor = isStarted ? '#06B6D4' : '#10B981';
+
+        if (!origin || !dest || (haversineDistanceKm(origin, dest) || 0) < 0.02) {
+          origin = tripPickup;
+          dest = tripDrop;
+          originLabel = trip.pickup || 'Pickup';
+          destLabel = trip.drop || trip.drop_location || 'Destination';
+        }
+      }
+    }
+
+    if (!isValidCoords(origin) || !isValidCoords(dest)) {
+      updateFullscreenMapSummary();
+      return null;
+    }
+
+    const routeResult = await fetchRoadRouteOSRM(origin, dest);
+    // Discard stale out-of-order response
+    if (reqSeq !== state.routeRequestSeq[mapKey]) return null;
+
+    // Double-ensure previous layers are cleared right before drawing
+    clearRouteLayers(map, mapKey);
+    if (!layerGroup) return null;
+
+    const poly = L.polyline(routeResult.coordinates, {
+      color: lineColor,
+      weight: 5,
+      opacity: 0.92,
+      lineJoin: 'round',
+      lineCap: 'round',
+      dashArray: routeResult.isFallback ? '8, 8' : null
     });
 
-    if (mapKey === 'rider') {
-      updateRouteLine(map, 'rider');
+    const startPin = createRoutePinMarker(origin, '#10B981', `<b>Start:</b> ${escapeHtml(originLabel)}`);
+    const endPin = createRoutePinMarker(dest, '#0052CC', `<b>Destination:</b> ${escapeHtml(destLabel)}`);
+
+    poly.addTo(layerGroup);
+    startPin.addTo(layerGroup);
+    endPin.addTo(layerGroup);
+
+    // Sync exact road distance & fare during Rider route selection
+    if (mapKey === 'rider' && !preserveFareDistance && !state.activeRiderRequest) {
+      state.distanceKm = Math.max(1, routeResult.distanceKm < 10 ? Number(routeResult.distanceKm.toFixed(1)) : Math.round(routeResult.distanceKm));
+      state.routeDurationMin = routeResult.durationMin;
+      calculateDistanceAndFare({ useExistingDistance: true });
+    } else if (mapKey === 'driver') {
+      state.driverRouteSummary = {
+        distanceKm: routeResult.distanceKm,
+        durationMin: routeResult.durationMin
+      };
     }
-  }
 
-  function updateRouteLine(map, mapKey = 'rider') {
-    if (!map) return;
-
-    if (mapKey === 'rider') {
-      if (state.mapMarkers.routeLine) {
-        map.removeLayer(state.mapMarkers.routeLine);
-        state.mapMarkers.routeLine = null;
-      }
-      if (state.mapMarkers.pickup) {
-        map.removeLayer(state.mapMarkers.pickup);
-        state.mapMarkers.pickup = null;
-      }
-      if (state.mapMarkers.drop) {
-        map.removeLayer(state.mapMarkers.drop);
-        state.mapMarkers.drop = null;
-      }
-
-      const p = state.pickupCoords;
-      const d = state.dropCoords;
-
-      if (p && d) {
-        state.mapMarkers.pickup = L.circleMarker([p.lat, p.lng], {
-          radius: 8,
-          color: '#FFFFFF',
-          fillColor: '#10B981',
-          fillOpacity: 1,
-          weight: 3
-        }).addTo(map).bindPopup(`<b>Pickup:</b> ${state.pickup}`);
-
-        state.mapMarkers.drop = L.circleMarker([d.lat, d.lng], {
-          radius: 8,
-          color: '#FFFFFF',
-          fillColor: '#0052CC',
-          fillOpacity: 1,
-          weight: 3
-        }).addTo(map).bindPopup(`<b>Drop:</b> ${state.drop}`);
-
-        state.mapMarkers.routeLine = L.polyline([[p.lat, p.lng], [d.lat, d.lng]], {
-          color: '#0A84FF',
-          weight: 4,
-          opacity: 0.9
-        }).addTo(map);
-
-        map.fitBounds([[p.lat, p.lng], [d.lat, d.lng]], { padding: [30, 30] });
-      }
-    } else if (mapKey === 'driver' && state.activeDriverTrip) {
-      const trip = state.activeDriverTrip;
-      if (trip.pickupLat && trip.pickupLng && trip.dropLat && trip.dropLng) {
-        if (state.mapMarkers.driverRouteLine) map.removeLayer(state.mapMarkers.driverRouteLine);
-        if (state.mapMarkers.driverPickup) map.removeLayer(state.mapMarkers.driverPickup);
-        if (state.mapMarkers.driverDrop) map.removeLayer(state.mapMarkers.driverDrop);
-
-        state.mapMarkers.driverPickup = L.circleMarker([trip.pickupLat, trip.pickupLng], {
-          radius: 8,
-          color: '#FFFFFF',
-          fillColor: '#10B981',
-          fillOpacity: 1,
-          weight: 3
-        }).addTo(map).bindPopup(`<b>Pickup:</b> ${trip.pickup}`);
-
-        state.mapMarkers.driverDrop = L.circleMarker([trip.dropLat, trip.dropLng], {
-          radius: 8,
-          color: '#FFFFFF',
-          fillColor: '#0052CC',
-          fillOpacity: 1,
-          weight: 3
-        }).addTo(map).bindPopup(`<b>Drop:</b> ${trip.drop}`);
-
-        state.mapMarkers.driverRouteLine = L.polyline([[trip.pickupLat, trip.pickupLng], [trip.dropLat, trip.dropLng]], {
-          color: '#10B981',
-          weight: 4,
-          opacity: 0.95
-        }).addTo(map);
-
-        map.fitBounds([[trip.pickupLat, trip.pickupLng], [trip.dropLat, trip.dropLng]], { padding: [30, 30] });
+    if (fitBounds && (!state.activeRiderRequest || state.fullscreenMap?.active || options.fitBounds === true)) {
+      const bounds = poly.getBounds();
+      if (bounds && bounds.isValid()) {
+        runProgrammaticCamera(mapKey, () => {
+          map.fitBounds(bounds, { padding: [36, 36], maxZoom: 15, animate: true });
+        });
       }
     }
+
+    if (state.fullscreenMap?.active && state.fullscreenMap.mapKey === mapKey) {
+      updateFullscreenMapSummary();
+    }
+
+    return routeResult;
   }
+
+  // =========================================================================
+  // FULL-SCREEN EXPANDABLE MAP MODE & DRIVER EXTERNAL GOOGLE MAPS NAVIGATION
+  // =========================================================================
+  window.openFullscreenMap = function (preferredKey) {
+    const mapKey = preferredKey || state.mode || 'rider';
+    const modal = document.getElementById('fullscreenMapModal');
+    const viewport = document.getElementById('fullscreenMapViewport');
+    const mapElId = mapKey === 'driver' ? 'driverInteractiveMap' : 'riderInteractiveMap';
+    const mapEl = document.getElementById(mapElId);
+    if (!modal || !viewport || !mapEl) return;
+
+    initMapWidget(mapElId, mapKey);
+
+    state.fullscreenMap.active = true;
+    state.fullscreenMap.mapKey = mapKey;
+    state.fullscreenMap.sheetCollapsed = false;
+
+    mapEl.classList.add('is-fullscreen-map');
+    viewport.appendChild(mapEl);
+    modal.classList.remove('hidden');
+
+    const sheetBody = document.getElementById('fsMapSheetBody');
+    const chevron = document.getElementById('fsMapSheetChevron');
+    if (sheetBody) sheetBody.classList.remove('hidden');
+    if (chevron) chevron.style.transform = 'rotate(0deg)';
+
+    updateFullscreenMapSummary();
+    updateFollowPillUI(mapKey);
+
+    try {
+      if (!window.history.state || !window.history.state.routemateFullscreenMap) {
+        window.history.pushState({ routemateFullscreenMap: true, mapKey }, '');
+      }
+    } catch (e) {}
+
+    setTimeout(() => {
+      const map = state.maps[mapKey];
+      if (map) {
+        map.invalidateSize();
+        updateRouteLine(map, mapKey, { fitBounds: true });
+      }
+      if (window.lucide) lucide.createIcons();
+    }, 80);
+  };
+
+  window.closeFullscreenMap = function (opts = {}) {
+    if (!state.fullscreenMap?.active) return;
+
+    // Intercept Android Back button cleanly via history state when closed via UI button
+    if (!opts.fromPopState && !opts.skipHistory && window.history.state?.routemateFullscreenMap) {
+      state.fullscreenMap.closingViaPop = true;
+      window.history.back();
+      setTimeout(() => {
+        if (state.fullscreenMap?.active) {
+          state.fullscreenMap.closingViaPop = false;
+          closeFullscreenMap({ fromPopState: true });
+        }
+      }, 150);
+      return;
+    }
+
+    const mapKey = state.fullscreenMap.mapKey || 'rider';
+    const hostId = mapKey === 'driver' ? 'driverMapHost' : 'riderMapHost';
+    const mapElId = mapKey === 'driver' ? 'driverInteractiveMap' : 'riderInteractiveMap';
+    const modal = document.getElementById('fullscreenMapModal');
+    const host = document.getElementById(hostId);
+    const mapEl = document.getElementById(mapElId);
+
+    if (mapEl) {
+      mapEl.classList.remove('is-fullscreen-map');
+      if (host) host.prepend(mapEl);
+    }
+    if (modal) modal.classList.add('hidden');
+
+    state.fullscreenMap.active = false;
+    state.fullscreenMap.closingViaPop = false;
+
+    setTimeout(() => {
+      const map = state.maps[mapKey];
+      if (map) {
+        map.invalidateSize();
+        updateRouteLine(map, mapKey, { fitBounds: true });
+      }
+      updateFollowPillUI(mapKey);
+    }, 80);
+  };
+
+  window.toggleFullscreenMapSheet = function (forceCollapsed) {
+    if (!state.fullscreenMap) return;
+    const next = typeof forceCollapsed === 'boolean' ? forceCollapsed : !state.fullscreenMap.sheetCollapsed;
+    state.fullscreenMap.sheetCollapsed = next;
+    const body = document.getElementById('fsMapSheetBody');
+    const chevron = document.getElementById('fsMapSheetChevron');
+    if (body) body.classList.toggle('hidden', next);
+    if (chevron) chevron.style.transform = next ? 'rotate(180deg)' : 'rotate(0deg)';
+  };
+
+  window.locateFullscreenMapUser = function () {
+    const mapKey = state.fullscreenMap?.mapKey || state.mode || 'rider';
+    locateUserGPS(mapKey);
+  };
+
+  window.fitFullscreenMapRoute = function () {
+    const mapKey = state.fullscreenMap?.mapKey || state.mode || 'rider';
+    const map = state.maps[mapKey];
+    if (map) {
+      updateRouteLine(map, mapKey, { fitBounds: true });
+    }
+  };
+
+  function updateFullscreenMapSummary() {
+    if (!state.fullscreenMap?.active) return;
+    const mapKey = state.fullscreenMap.mapKey || 'rider';
+    const statusText = document.getElementById('fsMapStatusText');
+    const statusDot = document.getElementById('fsMapStatusDot');
+    const hintEl = document.getElementById('fsMapCollapsedHint');
+    const body = document.getElementById('fsMapSheetBody');
+    if (!body) return;
+
+    if (mapKey === 'driver') {
+      const trip = state.activeDriverTrip || (state.activeDriverTrips && state.activeDriverTrips[0]) || null;
+      if (trip) {
+        const isStarted = trip.status === 'ride_started';
+        const distVal = state.driverRouteSummary?.distanceKm ? `${state.driverRouteSummary.distanceKm} km` : `${trip.distance || state.distanceKm || '--'} km`;
+        const etaVal = state.driverRouteSummary?.durationMin ? `~${state.driverRouteSummary.durationMin} min` : 'Live GPS';
+        if (statusText) statusText.textContent = isStarted ? 'In Transit to Drop' : 'Heading to Pickup';
+        if (statusDot) statusDot.className = `w-2 h-2 rounded-full ${isStarted ? 'bg-cyan-400' : 'bg-emerald-400'} animate-ping flex-shrink-0`;
+        if (hintEl) hintEl.textContent = `${isStarted ? 'Drop' : 'Pickup'}: ${(isStarted ? (trip.drop || 'Destination') : (trip.pickup || 'Pickup')).split(',')[0]} • ${distVal}`;
+
+        body.innerHTML = `
+          <div class="flex items-center justify-between gap-2">
+            <div class="min-w-0">
+              <p class="text-[10px] font-black uppercase tracking-wider ${isStarted ? 'text-cyan-600' : 'text-emerald-600'}">
+                ${isStarted ? 'Drop-off Route' : 'Pickup Route'} • ${escapeHtml(trip.riderName || 'Commuter')}
+              </p>
+              <p class="text-xs font-extrabold text-slate-900 truncate mt-0.5">${escapeHtml(isStarted ? (trip.drop || trip.drop_location || 'Destination') : (trip.pickup || 'Pickup'))}</p>
+            </div>
+            <div class="text-right flex-shrink-0">
+              <p class="text-sm font-black text-slate-900">${distVal}</p>
+              <p class="text-[10px] font-bold text-slate-500">${etaVal}</p>
+            </div>
+          </div>
+          <div class="grid grid-cols-2 gap-2 pt-1">
+            <button type="button" onclick="openDriverExternalNavigation('${trip.id}')" class="py-2.5 px-3 rounded-2xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-black flex items-center justify-center gap-1.5 shadow-md active:scale-95 transition cursor-pointer">
+              <i data-lucide="navigation" class="w-3.5 h-3.5"></i>
+              <span>Open in Google Maps</span>
+            </button>
+            <button type="button" onclick="closeFullscreenMap()" class="py-2.5 px-3 rounded-2xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-black flex items-center justify-center gap-1.5 shadow-md active:scale-95 transition cursor-pointer">
+              <i data-lucide="minimize-2" class="w-3.5 h-3.5"></i>
+              <span>Trip Controls</span>
+            </button>
+          </div>
+        `;
+      } else {
+        if (statusText) statusText.textContent = 'Driver Radar Live';
+        if (statusDot) statusDot.className = 'w-2 h-2 rounded-full bg-emerald-400 animate-ping flex-shrink-0';
+        if (hintEl) hintEl.textContent = `${(state.incomingRides || []).length} incoming ride request(s)`;
+        body.innerHTML = `
+          <div class="flex items-center justify-between gap-2">
+            <div>
+              <p class="text-[10px] font-black uppercase tracking-wider text-emerald-600">Telangana Driver Radar</p>
+              <p class="text-xs font-extrabold text-slate-900">${(state.incomingRides || []).length} nearby request(s) visible on map</p>
+            </div>
+            <button type="button" onclick="closeFullscreenMap()" class="px-4 py-2 rounded-xl bg-slate-900 text-white text-xs font-black active:scale-95 cursor-pointer">
+              Back
+            </button>
+          </div>
+        `;
+      }
+    } else {
+      const req = state.activeRiderRequest;
+      const isLive = req && ['driver_accepted', 'accepted', 'ride_started'].includes(req.status);
+      const distText = isLive && state.liveTrackingSummary
+        ? `${state.liveTrackingSummary.distKm} km`
+        : `${state.distanceKm} km`;
+      const etaText = isLive && state.liveTrackingSummary
+        ? `~${state.liveTrackingSummary.etaMin} min`
+        : (state.routeDurationMin ? `~${state.routeDurationMin} min` : 'Road route');
+
+      if (statusText) {
+        statusText.textContent = isLive
+          ? (req.status === 'ride_started' ? 'Live Ride In Transit' : 'Driver Approaching')
+          : 'Route Overview';
+      }
+      if (statusDot) {
+        statusDot.className = `w-2 h-2 rounded-full ${isLive ? 'bg-cyan-400 animate-ping' : 'bg-emerald-400'} flex-shrink-0`;
+      }
+      if (hintEl) {
+        hintEl.textContent = `${(state.pickup || 'Pickup').split(',')[0]} ➔ ${(state.drop || 'Destination').split(',')[0]} • ${distText}`;
+      }
+
+      body.innerHTML = `
+        <div class="flex items-center justify-between gap-2">
+          <div class="min-w-0 flex-1">
+            <p class="text-xs font-extrabold text-slate-900 truncate">${escapeHtml(state.pickup || 'Pickup')} ➔ ${escapeHtml(state.drop || 'Destination')}</p>
+            <p class="text-[11px] font-bold text-slate-500 mt-0.5">${distText} • ${etaText} • Exact Fuel Share <strong class="text-blue-700">₹${req ? req.fare : state.fare}</strong></p>
+          </div>
+          ${req ? `
+            <button type="button" onclick="closeFullscreenMap()" class="px-4 py-2.5 rounded-2xl bg-emerald-600 text-white text-xs font-black flex-shrink-0 shadow active:scale-95 cursor-pointer">
+              Ride Card
+            </button>
+          ` : `
+            <button type="button" onclick="closeFullscreenMap(); bookRideAction();" class="px-4 py-2.5 rounded-2xl btn-pill-primary text-xs font-black flex-shrink-0 shadow active:scale-95 cursor-pointer">
+              Find Ride
+            </button>
+          `}
+        </div>
+      `;
+    }
+
+    if (window.lucide) lucide.createIcons();
+  }
+
+  window.openDriverExternalNavigation = function (rideId) {
+    const trips = (state.activeDriverTrips && state.activeDriverTrips.length > 0)
+      ? state.activeDriverTrips
+      : (state.activeDriverTrip ? [state.activeDriverTrip] : []);
+    const trip = trips.find(t => t.id === rideId) || trips[0];
+    if (!trip) {
+      showToast('No active trip destination to navigate to.', 'warning');
+      return;
+    }
+
+    const isStarted = trip.status === 'ride_started';
+    const destLat = isStarted ? trip.dropLat : trip.pickupLat;
+    const destLng = isStarted ? trip.dropLng : trip.pickupLng;
+    const destText = isStarted ? (trip.drop || trip.drop_location || '') : (trip.pickup || '');
+
+    const destParam = isValidCoords({ lat: destLat, lng: destLng })
+      ? `${Number(destLat)},${Number(destLng)}`
+      : encodeURIComponent(destText || 'Telangana');
+
+    const params = new URLSearchParams({
+      api: '1',
+      destination: destParam,
+      travelmode: 'driving'
+    });
+    if (isValidCoords(state.userGPS)) {
+      params.set('origin', `${state.userGPS.lat},${state.userGPS.lng}`);
+    }
+
+    const mapsUrl = `https://www.google.com/maps/dir/?${params.toString()}`;
+    try {
+      const win = window.open(mapsUrl, '_blank', 'noopener,noreferrer');
+      if (!win) {
+        window.location.href = mapsUrl;
+      }
+    } catch (e) {
+      window.location.href = mapsUrl;
+    }
+  };
+
+  // Setup Android hardware/gesture Back + Escape + Bottom Sheet swipe gestures
+  (function bindFullscreenMapInteractions() {
+    window.addEventListener('popstate', () => {
+      if (state.fullscreenMap?.active) {
+        closeFullscreenMap({ fromPopState: true });
+      }
+    });
+
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && state.fullscreenMap?.active) {
+        closeFullscreenMap();
+      }
+    });
+
+    let touchStartY = null;
+    document.addEventListener('touchstart', (e) => {
+      const handle = document.getElementById('fsMapSheetHandle');
+      if (handle && handle.contains(e.target) && e.touches?.length === 1) {
+        touchStartY = e.touches[0].clientY;
+      } else {
+        touchStartY = null;
+      }
+    }, { passive: true });
+
+    document.addEventListener('touchend', (e) => {
+      if (touchStartY === null || !e.changedTouches?.length) return;
+      const deltaY = e.changedTouches[0].clientY - touchStartY;
+      touchStartY = null;
+      if (deltaY > 24) {
+        toggleFullscreenMapSheet(true);
+      } else if (deltaY < -24) {
+        toggleFullscreenMapSheet(false);
+      }
+    }, { passive: true });
+  })();
 
   // =========================================================================
   // STATEWIDE LOCATION AUTOCOMPLETE ENGINE (TELANGANA-WIDE)
@@ -2632,6 +3347,18 @@
 
       input.addEventListener('input', (e) => {
         const val = e.target.value.trim();
+        if (field === 'pickup') {
+          state.userEditedPickup = true;
+          state.pickup = val;
+          state.pickupCoords = (val.toLowerCase() === 'my live location' && isValidCoords(state.userGPS))
+            ? toLatLng(state.userGPS)
+            : resolveKnownLocationCoords(val);
+        } else {
+          state.userEditedDrop = true;
+          state.drop = val;
+          state.dropCoords = resolveKnownLocationCoords(val);
+        }
+
         if (clearBtn) {
           clearBtn.classList.toggle('hidden', val.length === 0);
         }
@@ -2654,6 +3381,23 @@
           const items = await fetchTelanganaSuggestions(val);
           renderSuggestions(field, items, val);
         }, 180);
+      });
+
+      input.addEventListener('change', async () => {
+        const val = input.value.trim();
+        if (!val) return;
+        const resolved = await resolveLocationTextIfNeeded(val, field);
+        if (resolved) {
+          if (field === 'pickup') {
+            state.pickup = val;
+            state.pickupCoords = resolved;
+          } else {
+            state.drop = val;
+            state.dropCoords = resolved;
+          }
+          calculateDistanceAndFare();
+          updateRouteLine(state.maps.rider, 'rider', { fitBounds: true });
+        }
       });
 
       input.addEventListener('focus', () => {
@@ -2756,14 +3500,16 @@
 
     if (field === 'pickup') {
       state.pickup = formatted;
-      state.pickupCoords = { lat: item.lat, lng: item.lng };
+      state.pickupCoords = { lat: Number(item.lat), lng: Number(item.lng) };
+      state.userEditedPickup = true;
     } else {
       state.drop = formatted;
-      state.dropCoords = { lat: item.lat, lng: item.lng };
+      state.dropCoords = { lat: Number(item.lat), lng: Number(item.lng) };
+      state.userEditedDrop = true;
     }
 
     calculateDistanceAndFare();
-    updateRouteLine(state.maps.rider, 'rider');
+    updateRouteLine(state.maps.rider, 'rider', { fitBounds: true });
     showToast(`📍 Set ${field}: ${item.title}`, 'info');
   };
 
@@ -2771,21 +3517,29 @@
     const dropdown = document.getElementById('pickupSuggestions');
     if (dropdown) dropdown.classList.add('hidden');
 
+    const applyGpsCoords = (latitude, longitude) => {
+      state.pickupCoords = { lat: latitude, lng: longitude };
+      state.userGPS = { ...(state.userGPS || {}), lat: latitude, lng: longitude };
+      state.pickup = 'My Live Location';
+      state.userEditedPickup = false;
+      const pInput = document.getElementById('inputPickup');
+      if (pInput) pInput.value = state.pickup;
+      const clearBtn = document.getElementById('btnClearPickup');
+      if (clearBtn) clearBtn.classList.remove('hidden');
+      updateUserGPSMarker(latitude, longitude);
+      calculateDistanceAndFare();
+      updateRouteLine(state.maps.rider, 'rider', { fitBounds: true });
+      showToast('📍 Live GPS set as pickup location!', 'success');
+    };
+
+    if (isValidCoords(state.userGPS)) {
+      applyGpsCoords(state.userGPS.lat, state.userGPS.lng);
+      return;
+    }
+
     showToast('Acquiring live GPS for pickup...', 'info');
     navigator.geolocation.getCurrentPosition(
-      (pos) => {
-        const { latitude, longitude } = pos.coords;
-        state.pickupCoords = { lat: latitude, lng: longitude };
-        state.userGPS = { lat: latitude, lng: longitude };
-        state.pickup = 'My Live Location';
-        const pInput = document.getElementById('inputPickup');
-        if (pInput) pInput.value = state.pickup;
-        updateUserGPSMarker(latitude, longitude);
-        calculateDistanceAndFare();
-        updateRouteLine(state.maps.rider, 'rider');
-        if (state.maps.rider) state.maps.rider.flyTo([latitude, longitude], 14);
-        showToast('📍 Live GPS set as pickup location!', 'success');
-      },
+      (pos) => applyGpsCoords(pos.coords.latitude, pos.coords.longitude),
       () => showToast('Could not acquire GPS position.', 'warning'),
       { enableHighAccuracy: true, timeout: 8000 }
     );
@@ -2799,6 +3553,16 @@
       input.value = '';
       input.focus();
     }
+    if (field === 'pickup') {
+      state.pickup = '';
+      state.pickupCoords = null;
+      state.userEditedPickup = true;
+    } else {
+      state.drop = '';
+      state.dropCoords = null;
+      state.userEditedDrop = true;
+    }
+    clearRouteLayers(state.maps.rider, 'rider');
     if (clearBtn) clearBtn.classList.add('hidden');
     if (dropdown) dropdown.classList.add('hidden');
   };
@@ -2824,6 +3588,7 @@
     if (state.mapTapTarget === 'pickup') {
       state.pickupCoords = { lat: latlng.lat, lng: latlng.lng };
       state.pickup = `Stop (${latlng.lat.toFixed(4)}, ${latlng.lng.toFixed(4)})`;
+      state.userEditedPickup = true;
       document.getElementById('inputPickup').value = state.pickup;
       state.mapTapTarget = 'drop';
       document.getElementById('mapTapTargetName').textContent = 'Drop Point';
@@ -2831,6 +3596,7 @@
     } else {
       state.dropCoords = { lat: latlng.lat, lng: latlng.lng };
       state.drop = `Stop (${latlng.lat.toFixed(4)}, ${latlng.lng.toFixed(4)})`;
+      state.userEditedDrop = true;
       document.getElementById('inputDrop').value = state.drop;
       state.mapTapMode = false;
       document.getElementById('mapTapModeBadge').classList.add('hidden');
@@ -2838,7 +3604,7 @@
     }
 
     calculateDistanceAndFare();
-    updateRouteLine(state.maps.rider);
+    updateRouteLine(state.maps.rider, 'rider', { fitBounds: true });
   }
 
   /**
@@ -2887,18 +3653,15 @@
   }
   window.calculateTieredFuelShareFare = calculateTieredFuelShareFare;
 
-  function calculateDistanceAndFare() {
-    const p = state.pickupCoords || { lat: 17.4018, lng: 78.5602 };
-    const d = state.dropCoords || { lat: 17.7265, lng: 79.1554 };
+  function calculateDistanceAndFare(options = {}) {
+    const p = isValidCoords(state.pickupCoords) ? state.pickupCoords : { lat: 17.4018, lng: 78.5602 };
+    const d = isValidCoords(state.dropCoords) ? state.dropCoords : { lat: 17.7265, lng: 79.1554 };
 
-    const R = 6371;
-    const dLat = (d.lat - p.lat) * Math.PI / 180;
-    const dLng = (d.lng - p.lng) * Math.PI / 180;
-    const a = Math.sin(dLat/2) * Math.sin(dLat/2) +
-              Math.cos(p.lat * Math.PI / 180) * Math.cos(d.lat * Math.PI / 180) *
-              Math.sin(dLng/2) * Math.sin(dLng/2);
-    const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1-a));
-    state.distanceKm = Math.max(3, Math.round(R * c * 1.2));
+    if (!options.useExistingDistance) {
+      const straightKm = haversineDistanceKm(p, d) || 3;
+      const estimatedKm = straightKm * 1.25;
+      state.distanceKm = Math.max(1, estimatedKm < 10 ? Number(estimatedKm.toFixed(1)) : Math.round(estimatedKm));
+    }
 
     const seats = (state.vehicleType === 'bike') ? 1 : Math.max(1, state.seatsBooked || 1);
     state.seatsBooked = seats;
@@ -2931,6 +3694,10 @@
 
     if (detailEl) {
       detailEl.textContent = `~${state.distanceKm} km • Direct Fuel Split`;
+    }
+
+    if (state.fullscreenMap?.active && state.fullscreenMap.mapKey === 'rider') {
+      updateFullscreenMapSummary();
     }
 
     if (window.lucide) lucide.createIcons();
@@ -3226,11 +3993,13 @@
     if (dInput) dInput.value = drop;
     state.pickup = pickup;
     state.drop = drop;
-    if (pLat && pLng) state.pickupCoords = { lat: pLat, lng: pLng };
-    if (dLat && dLng) state.dropCoords = { lat: dLat, lng: dLng };
+    state.userEditedPickup = true;
+    state.userEditedDrop = true;
+    if (pLat && pLng) state.pickupCoords = { lat: Number(pLat), lng: Number(pLng) };
+    if (dLat && dLng) state.dropCoords = { lat: Number(dLat), lng: Number(dLng) };
 
     calculateDistanceAndFare();
-    updateRouteLine(state.maps.rider);
+    updateRouteLine(state.maps.rider, 'rider', { fitBounds: true });
     showToast(`Route set: ${pickup} ➔ ${drop}`, 'info');
   };
 
@@ -3243,13 +4012,15 @@
       dInput.value = tmpVal;
       state.pickup = pInput.value;
       state.drop = dInput.value;
+      state.userEditedPickup = true;
+      state.userEditedDrop = true;
 
       const tmpCoords = state.pickupCoords;
       state.pickupCoords = state.dropCoords;
       state.dropCoords = tmpCoords;
 
       calculateDistanceAndFare();
-      updateRouteLine(state.maps.rider);
+      updateRouteLine(state.maps.rider, 'rider', { fitBounds: true });
     }
   };
 
@@ -3286,6 +4057,17 @@
     }
 
     try {
+      await ensurePickupDropCoords();
+      if (!isValidCoords(state.pickupCoords) || !isValidCoords(state.dropCoords)) {
+        showToast('Could not locate pickup or destination on map. Please pick from suggestions.', 'warning');
+        return;
+      }
+      if (state.maps.rider) {
+        await updateRouteLine(state.maps.rider, 'rider', { fitBounds: true });
+      } else {
+        calculateDistanceAndFare();
+      }
+
       const commCalc = calculateDynamicCommission({
         fare: state.fare,
         distance: state.distanceKm,
@@ -3583,6 +4365,11 @@
             <span class="font-mono text-[10px] text-white">Live GPS Active</span>
           </div>
 
+          <button type="button" onclick="openFullscreenMap('rider')" class="mt-2.5 w-full py-2.5 px-3 rounded-2xl bg-white/10 hover:bg-white/20 border border-white/20 text-white font-black text-xs flex items-center justify-center gap-2 transition cursor-pointer active:scale-95">
+            <i data-lucide="maximize-2" class="w-3.5 h-3.5 text-cyan-300"></i>
+            <span>Open Live Full-Screen Map</span>
+          </button>
+
           <!-- Active Commuter Live Fuel Share Payment Selection (UPI / Cash) -->
           <div class="mt-3.5 pt-3 border-t border-white/10 space-y-2.5">
             <div class="flex items-center justify-between text-xs">
@@ -3657,14 +4444,17 @@
     if (statusData.status === 'driver_accepted' || statusData.status === 'accepted') {
       state.activeRiderRequest.status = 'driver_accepted';
       state.activeRiderRequest.driver = statusData.driver;
+      state.mapAutoFollow.rider = true;
       renderRiderActiveHUD(state.activeRiderRequest);
+      if (state.maps.rider) updateRouteLine(state.maps.rider, 'rider', { fitBounds: true });
       playNotificationSound();
       showToast(`🎉 Driver ${statusData.driver?.name || ''} accepted your ride!`, 'success');
     } else if (statusData.status === 'ride_started') {
       state.activeRiderRequest.status = 'ride_started';
       if (statusData.driver) state.activeRiderRequest.driver = statusData.driver;
+      state.mapAutoFollow.rider = true;
       renderRiderActiveHUD(state.activeRiderRequest);
-      if (state.maps.rider) updateRouteLine(state.maps.rider, 'rider');
+      if (state.maps.rider) updateRouteLine(state.maps.rider, 'rider', { fitBounds: true });
       showToast('🚀 Ride Started! Live GPS route tracking is active. Have a safe journey.', 'success');
     } else if (statusData.status === 'ride_completed' || statusData.status === 'completed') {
       const completedRide = { ...state.activeRiderRequest, ...statusData };
@@ -3672,6 +4462,13 @@
         clearRideChatState(completedRide.id);
       }
       state.activeRiderRequest = null;
+      state.lastLiveDriverGPS = null;
+      state.liveTrackingSummary = null;
+      if (state.mapMarkers.driverVehicleMarker && state.maps.rider) {
+        try { state.maps.rider.removeLayer(state.mapMarkers.driverVehicleMarker); } catch (e) {}
+        state.mapMarkers.driverVehicleMarker = null;
+      }
+      if (state.maps.rider) updateRouteLine(state.maps.rider, 'rider', { fitBounds: true });
       const card = document.getElementById('riderActiveCard');
       if (card) {
         card.classList.add('hidden');
@@ -3723,6 +4520,13 @@
       await window.db.matching.cancelRequest(state.activeRiderRequest.id);
       state.activeRiderRequest = null;
     }
+    state.lastLiveDriverGPS = null;
+    state.liveTrackingSummary = null;
+    if (state.mapMarkers.driverVehicleMarker && state.maps.rider) {
+      try { state.maps.rider.removeLayer(state.mapMarkers.driverVehicleMarker); } catch (e) {}
+      state.mapMarkers.driverVehicleMarker = null;
+    }
+    if (state.maps.rider) updateRouteLine(state.maps.rider, 'rider', { fitBounds: true });
     const card = document.getElementById('riderActiveCard');
     if (card) {
       card.classList.add('hidden');
@@ -4365,6 +5169,18 @@
                   </span>
                 </div>
 
+                <!-- Navigation & Action Buttons for this Commuter -->
+                <div class="grid grid-cols-2 gap-2 pt-1">
+                  <button type="button" onclick="openDriverExternalNavigation('${trip.id}')" class="py-2.5 px-3 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-xs font-black flex items-center justify-center gap-1.5 shadow transition cursor-pointer active:scale-95">
+                    <i data-lucide="navigation" class="w-3.5 h-3.5"></i>
+                    <span>Google Maps</span>
+                  </button>
+                  <button type="button" onclick="openFullscreenMap('driver')" class="py-2.5 px-3 rounded-xl bg-white/10 hover:bg-white/20 border border-white/15 text-white text-xs font-black flex items-center justify-center gap-1.5 transition cursor-pointer active:scale-95">
+                    <i data-lucide="maximize-2" class="w-3.5 h-3.5 text-cyan-300"></i>
+                    <span>Full Map</span>
+                  </button>
+                </div>
+
                 <!-- Action Button for this Commuter -->
                 <div class="pt-1">
                   ${!isStarted ? `
@@ -4763,9 +5579,7 @@
 
       // 4. Clear driver route markers if no remaining active passengers
       if (state.activeDriverTrips.length === 0 && state.maps.driver) {
-        if (state.mapMarkers.driverRouteLine) { state.maps.driver.removeLayer(state.mapMarkers.driverRouteLine); state.mapMarkers.driverRouteLine = null; }
-        if (state.mapMarkers.driverPickup) { state.maps.driver.removeLayer(state.mapMarkers.driverPickup); state.mapMarkers.driverPickup = null; }
-        if (state.mapMarkers.driverDrop) { state.maps.driver.removeLayer(state.mapMarkers.driverDrop); state.mapMarkers.driverDrop = null; }
+        clearRouteLayers(state.maps.driver, 'driver');
       }
 
       closeDriverTripCompletionModal();

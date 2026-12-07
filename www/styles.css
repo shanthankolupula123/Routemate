@@ -279,6 +279,13 @@ body {
   overflow: hidden;
 }
 
+#riderInteractiveMap.is-fullscreen-map,
+#driverInteractiveMap.is-fullscreen-map {
+  min-height: 100% !important;
+  height: 100% !important;
+  border-radius: 0 !important;
+}
+
 .leaflet-container {
   font-family: inherit;
   width: 100% !important;

@@ -383,11 +383,23 @@
         </div>
 
         <!-- Real-Time Interactive Route Map Widget (Pure OpenStreetMap) -->
-        <div class="mt-4 rounded-2xl overflow-hidden border border-slate-200 relative">
+        <div id="riderMapHost" class="mt-4 rounded-2xl overflow-hidden border border-slate-200 relative h-44 bg-slate-100">
           <div id="riderInteractiveMap" class="w-full h-44 bg-slate-100 z-0"></div>
           
+          <!-- Expand Full-Screen Map Floating Button -->
+          <button type="button" onclick="openFullscreenMap('rider')" title="Expand Full-Screen Map" aria-label="Expand Full-Screen Map" class="absolute top-2.5 right-2.5 z-10 px-2.5 py-1.5 rounded-xl bg-white/95 backdrop-blur-sm shadow-md border border-slate-200 text-slate-800 hover:text-blue-600 text-[10px] font-black flex items-center gap-1 transition cursor-pointer active:scale-95">
+            <i data-lucide="maximize-2" class="w-3.5 h-3.5"></i>
+            <span>Full Map</span>
+          </button>
+
+          <!-- Recenter Auto-Follow Pill (Shown when user pans manually during active tracking) -->
+          <button type="button" id="riderFollowPill" onclick="resumeMapAutoFollow('rider')" class="hidden absolute bottom-2.5 left-2.5 z-10 px-2.5 py-1.5 rounded-full bg-blue-600 hover:bg-blue-700 text-white text-[10px] font-black shadow-lg flex items-center gap-1 transition cursor-pointer active:scale-95">
+            <i data-lucide="navigation" class="w-3 h-3"></i>
+            <span>Recenter</span>
+          </button>
+
           <!-- GPS Locate Floating Button -->
-          <button type="button" onclick="locateUserGPS()" title="Find My Location" class="absolute bottom-2.5 right-2.5 z-10 p-2 rounded-xl bg-white shadow-md border border-slate-200 text-slate-700 hover:text-blue-600 transition cursor-pointer">
+          <button type="button" onclick="locateUserGPS('rider')" title="Find My Location" aria-label="Find My Location" class="absolute bottom-2.5 right-2.5 z-10 p-2 rounded-xl bg-white/95 shadow-md border border-slate-200 text-slate-700 hover:text-blue-600 transition cursor-pointer active:scale-95">
             <i data-lucide="crosshair" class="w-4 h-4"></i>
           </button>
 
@@ -658,11 +670,23 @@
           </div>
 
           <!-- Real-Time Interactive Route Map Widget (Pure OpenStreetMap) -->
-          <div class="mt-2 rounded-2xl overflow-hidden border border-slate-200 relative">
+          <div id="driverMapHost" class="mt-2 rounded-2xl overflow-hidden border border-slate-200 relative h-48 bg-slate-100">
             <div id="driverInteractiveMap" class="w-full h-48 bg-slate-100 z-0"></div>
 
+            <!-- Expand Full-Screen Driver Map Button -->
+            <button type="button" onclick="openFullscreenMap('driver')" title="Expand Full-Screen Map" aria-label="Expand Full-Screen Map" class="absolute top-2.5 right-2.5 z-10 px-2.5 py-1.5 rounded-xl bg-white/95 backdrop-blur-sm shadow-md border border-slate-200 text-slate-800 hover:text-emerald-600 text-[10px] font-black flex items-center gap-1 transition cursor-pointer active:scale-95">
+              <i data-lucide="maximize-2" class="w-3.5 h-3.5"></i>
+              <span>Full Map</span>
+            </button>
+
+            <!-- Recenter Auto-Follow Pill for Driver -->
+            <button type="button" id="driverFollowPill" onclick="resumeMapAutoFollow('driver')" class="hidden absolute bottom-2.5 left-2.5 z-10 px-2.5 py-1.5 rounded-full bg-emerald-600 hover:bg-emerald-700 text-white text-[10px] font-black shadow-lg flex items-center gap-1 transition cursor-pointer active:scale-95">
+              <i data-lucide="navigation" class="w-3 h-3"></i>
+              <span>Recenter</span>
+            </button>
+
             <!-- GPS Locate Floating Button on Map -->
-            <button type="button" onclick="locateUserGPS('driver')" title="Center on My GPS" class="absolute bottom-2.5 right-2.5 z-10 p-2 rounded-xl bg-white shadow-md border border-slate-200 text-slate-700 hover:text-blue-600 transition cursor-pointer active:scale-95">
+            <button type="button" onclick="locateUserGPS('driver')" title="Center on My GPS" aria-label="Center on My GPS" class="absolute bottom-2.5 right-2.5 z-10 p-2 rounded-xl bg-white/95 shadow-md border border-slate-200 text-slate-700 hover:text-blue-600 transition cursor-pointer active:scale-95">
               <i data-lucide="crosshair" class="w-4 h-4"></i>
             </button>
 
@@ -3248,6 +3272,53 @@
           <span>Confirm Cancel</span>
         </button>
       </div>
+    </div>
+  </div>
+
+  <!-- Full-Screen Expandable Map Overlay Modal -->
+  <div id="fullscreenMapModal" class="hidden fixed inset-0 z-[120] bg-slate-900 flex flex-col overflow-hidden">
+    <!-- Dedicated Map Mount Viewport -->
+    <div id="fullscreenMapViewport" class="absolute inset-0 w-full h-full z-0"></div>
+
+    <!-- Minimal Floating Top Bar (Non-blocking above map) -->
+    <div class="relative z-20 pointer-events-none flex items-center justify-between gap-2 px-3 pt-3 sm:px-4 sm:pt-4">
+      <button type="button" onclick="closeFullscreenMap()" aria-label="Minimize Full-Screen Map" class="pointer-events-auto flex items-center gap-1.5 px-3.5 py-2 rounded-full bg-white/95 backdrop-blur-md text-slate-900 text-xs font-black shadow-lg border border-slate-200/80 active:scale-95 transition cursor-pointer">
+        <i data-lucide="arrow-left" class="w-4 h-4"></i>
+        <span>Minimize</span>
+      </button>
+
+      <div id="fsMapStatusPill" class="pointer-events-auto px-3 py-1.5 rounded-full bg-slate-900/85 backdrop-blur-md text-white text-[11px] font-bold shadow-lg border border-white/15 flex items-center gap-1.5 max-w-[55vw]">
+        <span id="fsMapStatusDot" class="w-2 h-2 rounded-full bg-emerald-400 flex-shrink-0"></span>
+        <span id="fsMapStatusText" class="truncate">Route Overview</span>
+      </div>
+
+      <button type="button" onclick="fitFullscreenMapRoute()" title="Fit Entire Route" aria-label="Fit Entire Route" class="pointer-events-auto p-2 rounded-full bg-white/95 backdrop-blur-md text-slate-700 hover:text-blue-600 shadow-lg border border-slate-200/80 active:scale-95 transition cursor-pointer">
+        <i data-lucide="scan" class="w-4 h-4"></i>
+      </button>
+    </div>
+
+    <!-- Floating Bottom-Right Map Controls -->
+    <div class="relative z-20 pointer-events-none mt-auto px-3 pb-2 flex flex-col items-end gap-2">
+      <button type="button" id="fsMapFollowPill" onclick="resumeMapAutoFollow()" class="hidden pointer-events-auto px-3.5 py-2 rounded-full bg-blue-600 hover:bg-blue-700 text-white text-xs font-black shadow-xl border border-blue-400/50 flex items-center gap-1.5 active:scale-95 transition cursor-pointer">
+        <i data-lucide="navigation" class="w-3.5 h-3.5"></i>
+        <span>Recenter Live</span>
+      </button>
+
+      <button type="button" onclick="locateFullscreenMapUser()" title="Center on Live Location" aria-label="Center on Live Location" class="pointer-events-auto p-3 rounded-2xl bg-white/95 backdrop-blur-md text-slate-800 hover:text-blue-600 shadow-xl border border-slate-200 active:scale-95 transition cursor-pointer">
+        <i data-lucide="crosshair" class="w-5 h-5"></i>
+      </button>
+    </div>
+
+    <!-- Collapsible / Draggable Compact Bottom Card -->
+    <div id="fsMapBottomSheet" class="relative z-20 pointer-events-auto mx-2.5 mb-2.5 sm:mx-4 sm:mb-4 rounded-3xl bg-white/95 backdrop-blur-xl shadow-2xl border border-slate-200/90 transition-all duration-200">
+      <div id="fsMapSheetHandle" onclick="toggleFullscreenMapSheet()" class="w-full pt-2.5 pb-1.5 px-4 flex items-center justify-between cursor-pointer select-none">
+        <span id="fsMapCollapsedHint" class="text-[11px] font-bold text-slate-600 truncate max-w-[65%]">Route Summary</span>
+        <div class="w-10 h-1.5 rounded-full bg-slate-300 flex-shrink-0"></div>
+        <span class="w-7 h-6 rounded-full bg-slate-100 text-slate-600 flex items-center justify-center flex-shrink-0">
+          <i id="fsMapSheetChevron" data-lucide="chevron-down" class="w-4 h-4 transition-transform duration-200"></i>
+        </span>
+      </div>
+      <div id="fsMapSheetBody" class="px-4 pb-3.5 space-y-2.5"></div>
     </div>
   </div>
 

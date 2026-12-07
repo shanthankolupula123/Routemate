@@ -3411,10 +3411,31 @@
 
     /**
      * Broadcast live driver GPS coordinates smoothly over Supabase Realtime
+     * Throttled to 3.5s or >= 15m displacement so tracking stays responsive without flooding sockets.
      */
-    broadcastDriverGPS(driverId, coords, tripIds = []) {
+    _lastGpsBroadcastAt: 0,
+    _lastGpsBroadcastCoords: null,
+    _shouldBroadcastDriverGPS(coords) {
+      const now = Date.now();
+      const elapsed = now - (this._lastGpsBroadcastAt || 0);
+      if (!this._lastGpsBroadcastCoords || elapsed >= 3500) return true;
+
+      const prev = this._lastGpsBroadcastCoords;
+      const dLat = (Number(coords.lat) - prev.lat) * Math.PI / 180;
+      const dLng = (Number(coords.lng) - prev.lng) * Math.PI / 180;
+      const a = Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+        Math.cos(prev.lat * Math.PI / 180) * Math.cos(Number(coords.lat) * Math.PI / 180) *
+        Math.sin(dLng / 2) * Math.sin(dLng / 2);
+      const movedKm = 6371 * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+      if (movedKm >= 0.015) return true; // >= 15 meters movement
+
+      const headingDelta = Math.abs(Number(coords.heading || 0) - Number(prev.heading || 0));
+      return elapsed >= 1500 && headingDelta >= 25;
+    },
+    broadcastDriverGPS(driverId, coords, tripIds = [], forceImmediate = false) {
       const client = getSupabase();
-      if (!client || !coords || !coords.lat || !coords.lng) return;
+      if (!client || !coords || !coords.lat || !coords.lng) return false;
+      if (!forceImmediate && !this._shouldBroadcastDriverGPS(coords)) return false;
 
       const payload = {
         lat: Number(coords.lat),
@@ -3423,6 +3444,13 @@
         speed: Number(coords.speed || 0),
         driverId: driverId,
         timestamp: Date.now()
+      };
+
+      this._lastGpsBroadcastAt = payload.timestamp;
+      this._lastGpsBroadcastCoords = {
+        lat: payload.lat,
+        lng: payload.lng,
+        heading: payload.heading
       };
 
       try {
@@ -3436,8 +3464,10 @@
             rCh.send({ type: 'broadcast', event: 'driver_gps_update', payload: { ...payload, tripId: tId } });
           });
         }
+        return true;
       } catch (err) {
         console.warn('Realtime GPS broadcast notice:', err.message);
+        return false;
       }
     }
   };
