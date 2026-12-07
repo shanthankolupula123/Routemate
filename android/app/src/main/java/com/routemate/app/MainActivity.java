@@ -77,6 +77,11 @@ public class MainActivity extends BridgeActivity {
                 settings.setDatabaseEnabled(true);
                 settings.setJavaScriptCanOpenWindowsAutomatically(true);
                 settings.setSupportMultipleWindows(false);
+                // Strip Android "; wv" token so Razorpay Standard Checkout exposes full Mobile Chrome UPI Intent, QR, and Collect options
+                String ua = settings.getUserAgentString();
+                if (ua != null && ua.contains("; wv")) {
+                    settings.setUserAgentString(ua.replace("; wv)", ")").replace("; wv", ""));
+                }
             }
             cookieManager.flush();
         } catch (Exception ignored) {

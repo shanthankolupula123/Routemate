@@ -50,10 +50,12 @@ function buildRazorpayCheckoutOptions({
     },
     method: {
       upi: true,
+      qr: true,
       card: true,
       netbanking: true,
       wallet: true
     },
+    webview_intent: true,
     config: {
       display: {
         blocks: {
