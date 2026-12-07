@@ -182,23 +182,28 @@ public class RoutemateAuthPlugin extends Plugin {
                             );
                             Log.e(TAG, "CredentialManager onError: " + detail);
 
-                            // If explicit SignInWithGoogle button flow fails cleanly due to NoCredential / unsupported, retry GetGoogleIdOption once
-                            if (useButtonFlow && (e instanceof NoCredentialException || rawMsg.toLowerCase().contains("no credential"))) {
-                                Log.i(TAG, "SignInWithGoogle reported NoCredential; retrying with GetGoogleIdOption.");
+                            // If explicit SignInWithGoogle button flow fails due to NoCredential or fast auto-cancel (<1500ms, e.g., SHA-1/account sheet glitch), retry GetGoogleIdOption once
+                            if (useButtonFlow && (
+                                    e instanceof NoCredentialException
+                                    || rawMsg.toLowerCase().contains("no credential")
+                                    || (e instanceof GetCredentialCancellationException && elapsedMs < 1500)
+                            )) {
+                                Log.i(TAG, "SignInWithGoogle failed (" + errClass + " in " + elapsedMs + "ms); retrying with GetGoogleIdOption.");
                                 requestGoogleCredential(activity, serverClientId, false, call);
                                 return;
                             }
 
                             // Distinguish genuine user tap dismiss vs instant/Play-Services programmatic cancel (e.g., SHA-1 mismatch or [16])
                             if (e instanceof GetCredentialCancellationException) {
-                                boolean looksProgrammatic = elapsedMs < 900
+                                boolean looksProgrammatic = elapsedMs < 2000
                                         || rawMsg.contains("16")
                                         || rawMsg.contains("10")
                                         || rawMsg.contains("28444")
                                         || rawMsg.toLowerCase().contains("developer")
                                         || rawMsg.toLowerCase().contains("reauth")
                                         || rawMsg.toLowerCase().contains("whitelist")
-                                        || rawMsg.toLowerCase().contains("cannot find");
+                                        || rawMsg.toLowerCase().contains("cannot find")
+                                        || rawMsg.toLowerCase().contains("activity is cancelled");
                                 String code = looksProgrammatic ? "CREDENTIAL_AUTO_CANCELLED" : "USER_CANCELLED";
                                 call.reject(detail, code);
                                 return;

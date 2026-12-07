@@ -1839,7 +1839,11 @@
 
   async function fallbackGoogleOAuth(emailVal) {
     try {
-      await window.db.auth.signInWithGoogle();
+      const authRes = await window.db.auth.signInWithGoogle();
+      if (authRes?.user && !state.currentUser && typeof handleAuthUserFlow === 'function') {
+        const normalized = normalizeAuthUser(authRes.user);
+        await handleAuthUserFlow(normalized, true);
+      }
     } catch (err) {
       const errCode = err?.code || 'GOOGLE_AUTH_ERROR';
       const errMsg = err?.message || 'Google sign-in could not be completed.';

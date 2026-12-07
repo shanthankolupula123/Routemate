@@ -518,13 +518,24 @@
             err
           });
 
-          // Only treat as genuine manual dismissal if Android reported slow USER_CANCELLED (>900ms, no Play Services error code)
-          const hasConfigIndicator = /\[10\]|\[16\]|\[28444\]|16:|10:|developer|whitelist|sha1=|reauth|cannot find|no credential/i.test(errMsg);
-          if (errCode === 'USER_CANCELLED' && !hasConfigIndicator) {
+          // Detect legacy v1.0.1 masked cancellation ("Google sign-in was cancelled by user.") or fast programmatic
+          // Play Services cancellation (< 2000ms) / SHA-1 mismatch so we fall back cleanly to Chrome Custom Tab OAuth.
+          const isLegacyMaskedCancel = /^Google sign-in was cancelled by user\.?$/i.test(errMsg.trim());
+          const elapsedMatch = errMsg.match(/\((\d+)ms,/i);
+          const nativeElapsedMs = elapsedMatch ? Number(elapsedMatch[1]) : null;
+          const isFastAutoCancel = nativeElapsedMs !== null && nativeElapsedMs < 2000;
+          const hasConfigIndicator = /\[10\]|\[16\]|\[28444\]|16:|10:|developer|whitelist|sha1=|reauth|cannot find|no credential|activity is cancelled/i.test(errMsg);
+          if (errCode === 'USER_CANCELLED' && !isLegacyMaskedCancel && !isFastAutoCancel && !hasConfigIndicator) {
             const userDismissErr = new Error(errMsg);
             userDismissErr.code = 'USER_CANCELLED';
             throw userDismissErr;
           }
+          console.log('ℹ️ [GOOGLE AUTH] Credential Manager did not complete; continuing to Chrome Custom Tab OAuth fallback...', {
+            errCode,
+            isLegacyMaskedCancel,
+            nativeElapsedMs,
+            hasConfigIndicator
+          });
         }
 
         // 1b. Native Fallback: Chrome Custom Tab OAuth via Supabase (works even if Credential Manager SHA-1 / Play Services account sheet fails)
