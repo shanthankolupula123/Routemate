@@ -542,67 +542,82 @@
       if (nativePlugin && typeof nativePlugin.signInWithGoogle === 'function') {
         let nativeErr = null;
         let signingInfo = null;
+        let skipNativeCm = false;
         try {
-          if (typeof nativePlugin.getSigningInfo === 'function') {
-            signingInfo = await nativePlugin.getSigningInfo().catch(() => null);
+          const skipUntil = Number(window.localStorage.getItem('routemate_cm_skip_until') || 0);
+          if (skipUntil > Date.now()) {
+            skipNativeCm = true;
           }
-          console.log('🔐 [GOOGLE AUTH] Launching Android Credential Manager...', {
-            serverClientId: GOOGLE_WEB_CLIENT_ID,
-            packageName: signingInfo?.packageName || 'com.routemate.app',
-            sha1: signingInfo?.sha1 || 'unavailable'
-          });
-          const cred = await nativePlugin.signInWithGoogle({
-            serverClientId: GOOGLE_WEB_CLIENT_ID
-          });
-          if (cred && cred.idToken) {
-            const jwtClaims = decodeJwtPayload(cred.idToken);
-            const profile = {
-              email: cred.email || jwtClaims.email || '',
-              name: cred.displayName || jwtClaims.name || '',
-              picture: cred.profilePictureUri || jwtClaims.picture || '',
-              sub: jwtClaims.sub || '',
-              id_token: cred.idToken
-            };
-            if (!profile.email) {
-              throw new Error('Google Sign-In returned an ID token without an email claim.');
-            }
-            if (typeof window.handleGoogleProfileSuccess === 'function') {
-              await window.handleGoogleProfileSuccess(profile);
-            }
-            syncLocalAuthToNative();
-            return { user: profile };
-          }
-          throw new Error('Native Google Sign-In returned an empty credential.');
-        } catch (err) {
-          nativeErr = err;
-          const errCode = err?.code || 'CREDENTIAL_ERROR';
-          const errMsg = err?.message || String(err || 'Native Google Sign-In failed');
-          console.error('❌ [GOOGLE AUTH] Android Credential Manager error:', {
-            code: errCode,
-            message: errMsg,
-            sha1: signingInfo?.sha1,
-            sha256: signingInfo?.sha256,
-            err
-          });
+        } catch (e) {}
 
-          // Detect legacy v1.0.1 masked cancellation ("Google sign-in was cancelled by user.") or fast programmatic
-          // Play Services cancellation (< 2000ms) / SHA-1 mismatch so we fall back cleanly to Chrome Custom Tab OAuth.
-          const isLegacyMaskedCancel = /^Google sign-in was cancelled by user\.?$/i.test(errMsg.trim());
-          const elapsedMatch = errMsg.match(/\((\d+)ms,/i);
-          const nativeElapsedMs = elapsedMatch ? Number(elapsedMatch[1]) : null;
-          const isFastAutoCancel = nativeElapsedMs !== null && nativeElapsedMs < 2000;
-          const hasConfigIndicator = /\[10\]|\[16\]|\[28444\]|16:|10:|developer|whitelist|sha1=|reauth|cannot find|no credential|activity is cancelled/i.test(errMsg);
-          if (errCode === 'USER_CANCELLED' && !isLegacyMaskedCancel && !isFastAutoCancel && !hasConfigIndicator) {
-            const userDismissErr = new Error(errMsg);
-            userDismissErr.code = 'USER_CANCELLED';
-            throw userDismissErr;
+        if (!skipNativeCm) {
+          try {
+            if (typeof nativePlugin.getSigningInfo === 'function') {
+              signingInfo = await nativePlugin.getSigningInfo().catch(() => null);
+            }
+            console.log('🔐 [GOOGLE AUTH] Launching Android Credential Manager...', {
+              serverClientId: GOOGLE_WEB_CLIENT_ID,
+              packageName: signingInfo?.packageName || 'com.routemate.app',
+              sha1: signingInfo?.sha1 || 'unavailable'
+            });
+            const cred = await nativePlugin.signInWithGoogle({
+              serverClientId: GOOGLE_WEB_CLIENT_ID
+            });
+            if (cred && cred.idToken) {
+              try { window.localStorage.removeItem('routemate_cm_skip_until'); } catch (e) {}
+              const jwtClaims = decodeJwtPayload(cred.idToken);
+              const profile = {
+                email: cred.email || jwtClaims.email || '',
+                name: cred.displayName || jwtClaims.name || '',
+                picture: cred.profilePictureUri || jwtClaims.picture || '',
+                sub: jwtClaims.sub || '',
+                id_token: cred.idToken
+              };
+              if (!profile.email) {
+                throw new Error('Google Sign-In returned an ID token without an email claim.');
+              }
+              if (typeof window.handleGoogleProfileSuccess === 'function') {
+                await window.handleGoogleProfileSuccess(profile);
+              }
+              syncLocalAuthToNative();
+              return { user: profile };
+            }
+            throw new Error('Native Google Sign-In returned an empty credential.');
+          } catch (err) {
+            nativeErr = err;
+            const errCode = err?.code || 'CREDENTIAL_ERROR';
+            const errMsg = err?.message || String(err || 'Native Google Sign-In failed');
+            console.error('❌ [GOOGLE AUTH] Android Credential Manager error:', {
+              code: errCode,
+              message: errMsg,
+              sha1: signingInfo?.sha1,
+              sha256: signingInfo?.sha256,
+              err
+            });
+
+            // Detect legacy v1.0.1 masked cancellation ("Google sign-in was cancelled by user.") or fast programmatic
+            // Play Services cancellation (< 2000ms) / SHA-1 mismatch so we fall back cleanly to Chrome Custom Tab OAuth.
+            const isLegacyMaskedCancel = /^Google sign-in was cancelled by user\.?$/i.test(errMsg.trim());
+            const elapsedMatch = errMsg.match(/\((\d+)ms,/i);
+            const nativeElapsedMs = elapsedMatch ? Number(elapsedMatch[1]) : null;
+            const isFastAutoCancel = nativeElapsedMs !== null && nativeElapsedMs < 2000;
+            const hasConfigIndicator = /\[10\]|\[16\]|\[28444\]|16:|10:|developer|whitelist|sha1=|reauth|cannot find|no credential|activity is cancelled/i.test(errMsg);
+            if (errCode === 'USER_CANCELLED' && !isLegacyMaskedCancel && !isFastAutoCancel && !hasConfigIndicator) {
+              const userDismissErr = new Error(errMsg);
+              userDismissErr.code = 'USER_CANCELLED';
+              throw userDismissErr;
+            }
+            // Cache CM unavailability briefly (6h) so subsequent taps open Chrome Custom Tab immediately without 3s lag
+            try {
+              window.localStorage.setItem('routemate_cm_skip_until', String(Date.now() + 6 * 3600 * 1000));
+            } catch (e) {}
+            console.log('ℹ️ [GOOGLE AUTH] Credential Manager did not complete; continuing to Chrome Custom Tab OAuth fallback...', {
+              errCode,
+              isLegacyMaskedCancel,
+              nativeElapsedMs,
+              hasConfigIndicator
+            });
           }
-          console.log('ℹ️ [GOOGLE AUTH] Credential Manager did not complete; continuing to Chrome Custom Tab OAuth fallback...', {
-            errCode,
-            isLegacyMaskedCancel,
-            nativeElapsedMs,
-            hasConfigIndicator
-          });
         }
 
         // 1b. Native Fallback: Open Routemate's own Chrome Custom Tab Google Sign-In bridge
@@ -659,7 +674,7 @@
                     );
                     tabErr.code = 'OAUTH_CALLBACK_MISSING';
                     reject(tabErr);
-                  }, 1800);
+                  }, 450);
                 }
               };
 
@@ -932,37 +947,54 @@
 
       try {
         let profile = null;
-        let candidateRows = [];
+        const candidateRows = [];
+        const timeoutSig = typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(4000) : undefined;
+        const restHeaders = {
+          'apikey': SUPABASE_CONFIG.publishableKey,
+          'Authorization': `Bearer ${SUPABASE_CONFIG.publishableKey}`
+        };
 
-        // 1. Query by UUID if valid (auth.uid())
+        // Run ID lookup, email lookup, and KYC lookup IN PARALLEL to cut sign-in & startup latency by 3x
+        const tasks = [];
+
         if (userId && isUUID(userId)) {
-          const resp = await fetch(`${SUPABASE_CONFIG.url}/rest/v1/profiles?id=eq.${encodeURIComponent(userId)}&select=*&limit=1`, {
-            method: 'GET',
-            headers: {
-              'apikey': SUPABASE_CONFIG.publishableKey,
-              'Authorization': `Bearer ${SUPABASE_CONFIG.publishableKey}`
-            }
-          });
-          if (resp.ok) {
-            const rows = await resp.json();
-            if (Array.isArray(rows) && rows.length > 0) candidateRows.push(...rows);
-          }
+          tasks.push(
+            fetch(`${SUPABASE_CONFIG.url}/rest/v1/profiles?id=eq.${encodeURIComponent(userId)}&select=*&limit=1`, {
+              method: 'GET',
+              headers: restHeaders,
+              signal: timeoutSig
+            }).then(r => (r.ok ? r.json() : [])).catch(() => [])
+          );
+        } else {
+          tasks.push(Promise.resolve([]));
         }
 
-        // 2. Query by email across all columns (role JSON and phone column)
         if (cleanEmail) {
-          const resp = await fetch(`${SUPABASE_CONFIG.url}/rest/v1/profiles?or=(role.ilike.*${encodeURIComponent(cleanEmail)}*,phone.eq.${encodeURIComponent(cleanEmail)})&select=*`, {
-            method: 'GET',
-            headers: {
-              'apikey': SUPABASE_CONFIG.publishableKey,
-              'Authorization': `Bearer ${SUPABASE_CONFIG.publishableKey}`
-            }
-          });
-          if (resp.ok) {
-            const rows = await resp.json();
-            if (Array.isArray(rows) && rows.length > 0) candidateRows.push(...rows);
-          }
+          tasks.push(
+            fetch(`${SUPABASE_CONFIG.url}/rest/v1/profiles?or=(role.ilike.*${encodeURIComponent(cleanEmail)}*,phone.eq.${encodeURIComponent(cleanEmail)})&select=*`, {
+              method: 'GET',
+              headers: restHeaders,
+              signal: timeoutSig
+            }).then(r => (r.ok ? r.json() : [])).catch(() => [])
+          );
+        } else {
+          tasks.push(Promise.resolve([]));
         }
+
+        if (cleanEmail || (userId && isUUID(userId))) {
+          tasks.push(
+            kyc.getDriverKyc(userId, cleanEmail).catch(() => null)
+          );
+        } else {
+          tasks.push(Promise.resolve(null));
+        }
+
+        const [idRes, emailRes, kycRes] = await Promise.allSettled(tasks);
+        const rowsById = idRes.status === 'fulfilled' && Array.isArray(idRes.value) ? idRes.value : [];
+        const rowsByEmail = emailRes.status === 'fulfilled' && Array.isArray(emailRes.value) ? emailRes.value : [];
+        const kycResp = kycRes.status === 'fulfilled' ? kycRes.value : null;
+
+        candidateRows.push(...rowsById, ...rowsByEmail);
 
         // Prioritize the profile row that contains actual stored credentials (valid 10-digit phone and real name)
         if (candidateRows.length > 0) {
@@ -983,10 +1015,9 @@
           profile = unpackProfile(bestRow);
         }
 
-        // 4. Enrich or Fallback check in driver_kyc (API gateway or table)
-        if (cleanEmail || (userId && isUUID(userId))) {
+        // Enrich or Fallback check from parallel driver_kyc result
+        if (kycResp) {
           try {
-            const kycResp = await kyc.getDriverKyc(userId, cleanEmail);
             const kSub = kycResp?.submission || kycResp;
             const kStatus = kycResp?.status || kSub?.status;
             if (kStatus && kStatus !== 'not_submitted') {

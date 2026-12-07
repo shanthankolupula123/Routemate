@@ -31,6 +31,12 @@
   <meta name="twitter:description" content="Peer-to-Peer Cost Sharing • ₹0 Platform Commission across Telangana" />
   <meta name="twitter:image" content="https://www.routemate.pro/app-logo.png" />
 
+  <!-- Network Preconnect Hints for Fast Startup -->
+  <link rel="preconnect" href="https://hjieeilzfbvubkhmlmdg.supabase.co" crossorigin />
+  <link rel="preconnect" href="https://accounts.google.com" crossorigin />
+  <link rel="preconnect" href="https://router.project-osrm.org" crossorigin />
+  <link rel="preconnect" href="https://tile.openstreetmap.org" crossorigin />
+
   <!-- Tailwind CSS CDN -->
   <script src="https://cdn.tailwindcss.com"></script>
   <script>
@@ -64,8 +70,8 @@
   <!-- Official Google Identity Services SDK -->
   <script src="https://accounts.google.com/gsi/client" async defer></script>
 
-  <!-- Official Razorpay Checkout SDK -->
-  <script src="https://checkout.razorpay.com/v1/checkout.js"></script>
+  <!-- Official Razorpay Checkout SDK (Deferred so it never blocks app startup) -->
+  <script src="https://checkout.razorpay.com/v1/checkout.js" defer></script>
 
   <!-- Official Brand Stylesheet -->
   <link rel="stylesheet" href="styles.css?v=20261026_gis_direct_popup_v46" />

@@ -452,18 +452,19 @@
       }
     } catch (e) {}
 
-    // 1b. Fast-unlock on app reopen when complete session already exists locally, while refreshing DB in background
+    // 1b. Fast-unlock immediately when a complete profile already exists locally (including returning Google users),
+    // while refreshing profile + KYC silently in the background.
     let unlockedEarly = false;
     const cachedPhoneDigits = String(user.phone || '').replace(/\D/g, '');
     const cachedProfileComplete = cachedPhoneDigits.length >= 10 && user.name && user.name !== 'User' && !user.name.includes('@');
-    if (!isNewSignIn && cachedProfileComplete) {
+    if (cachedProfileComplete) {
       closeProfileCompletionModal();
       state.pendingCompletionUser = null;
-      unlockAppWithUser(user, false);
+      unlockAppWithUser(user, isNewSignIn);
       unlockedEarly = true;
     }
 
-    // 2. Query Supabase `profiles` table using User ID or Email
+    // 2. Query Supabase `profiles` + `driver_kyc` in parallel via getUserProfile
     let dbProfile = null;
     try {
       if (window.db?.auth?.getUserProfile) {
@@ -512,9 +513,9 @@
       console.warn('Profile DB check notice:', e);
     }
 
-    // 2b. Fallback check to Driver KYC table if phone or KYC is still missing
+    // 2b. Fallback check to Driver KYC table ONLY if getUserProfile did not return a profile record
     const phoneDigitsSoFar = String(user.phone || '').replace(/\D/g, '');
-    if ((phoneDigitsSoFar.length < 10 || !user.kyc_status) && window.db?.kyc?.getDriverKyc) {
+    if (!dbProfile && (phoneDigitsSoFar.length < 10 || !user.kyc_status) && window.db?.kyc?.getDriverKyc) {
       try {
         const kycCheck = await window.db.kyc.getDriverKyc(user.id, user.email);
         const kSub = kycCheck?.submission || kycCheck;
@@ -842,19 +843,23 @@
     }
 
     if (isSuperAdmin) {
-      loadAdminKycSubmissions();
-      loadAdminSafetyData();
+      setTimeout(() => {
+        loadAdminKycSubmissions();
+        loadAdminSafetyData();
+      }, 220);
     }
 
     updateProfileUI();
 
-    // Load Driver KYC, wallet balance, and vehicle registrations immediately
-    checkDriverKycStatus(false);
-    listenForDriverSafetyAlerts(user);
-    initNotificationSystem(user);
-
-    // Default to commuter mode (user can freely toggle rider/driver anytime via header slider or bottom nav)
+    // Default to commuter mode immediately so first paint is instant
     switchMode('rider');
+
+    // Defer secondary KYC/safety/notifications sync cleanly after first UI frame
+    setTimeout(() => {
+      checkDriverKycStatus(false);
+      listenForDriverSafetyAlerts(user);
+      initNotificationSystem(user);
+    }, 120);
 
     // Ensure Leaflet map computes accurate dimensions once DOM is visible
     setTimeout(() => {
@@ -1080,10 +1085,14 @@
   window.renderAllUpiDisplays = renderAllUpiDisplays;
 
   let isRevalidatingUser = false;
+  let lastRevalidatedAt = 0;
   async function revalidateUserProfileAndUpi(silent = false) {
     const user = state.currentUser;
     if (!user || !user.id || isRevalidatingUser) return;
+    const now = Date.now();
+    if (silent && (now - lastRevalidatedAt) < 15000) return;
     isRevalidatingUser = true;
+    lastRevalidatedAt = now;
 
     try {
       if (!silent) showToast('Syncing profile & payment credentials...', 'info');
