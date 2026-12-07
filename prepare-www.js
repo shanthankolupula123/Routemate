@@ -26,7 +26,8 @@ const filesToCopy = [
   'manifest.json',
   'site.webmanifest',
   'terms.html',
-  'privacy.html'
+  'privacy.html',
+  'google-app-auth.html'
 ];
 
 filesToCopy.forEach(file => {

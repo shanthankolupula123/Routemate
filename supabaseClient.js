@@ -396,15 +396,74 @@
 
     async handleNativeAuthCallbackUrl(callbackUrl) {
       const client = getSupabase();
-      if (!client || !callbackUrl) return null;
+      if (!callbackUrl) return null;
       try {
         const parsed = new URL(callbackUrl);
         const searchParams = parsed.searchParams;
         const hashParams = new URLSearchParams((parsed.hash || '').replace(/^#/, ''));
+        if (hashParams.get('cancelled') === '1' || searchParams.get('cancelled') === '1') {
+          const cancelErr = new Error('Google sign-in was cancelled.');
+          cancelErr.code = 'USER_CANCELLED';
+          throw cancelErr;
+        }
+
         const oauthError = searchParams.get('error_description') || searchParams.get('error') || hashParams.get('error_description') || hashParams.get('error');
         if (oauthError) {
           throw new Error(decodeURIComponent(oauthError));
         }
+
+        const googleIdToken = hashParams.get('google_id_token') || searchParams.get('google_id_token');
+        if (googleIdToken) {
+          let jwtClaims = {};
+          try {
+            const base64Url = googleIdToken.split('.')[1];
+            const base64 = base64Url.replace(/-/g, '+').replace(/_/g, '/');
+            const jsonPayload = decodeURIComponent(
+              atob(base64)
+                .split('')
+                .map((c) => '%' + ('00' + c.charCodeAt(0).toString(16)).slice(-2))
+                .join('')
+            );
+            jwtClaims = JSON.parse(jsonPayload);
+          } catch (e) {}
+
+          const profile = {
+            email: jwtClaims.email || '',
+            name: jwtClaims.name || '',
+            picture: jwtClaims.picture || '',
+            sub: jwtClaims.sub || '',
+            id_token: googleIdToken
+          };
+          if (!profile.email) {
+            throw new Error('Google ID token did not include an email address.');
+          }
+          if (typeof window.handleGoogleProfileSuccess === 'function') {
+            await window.handleGoogleProfileSuccess(profile);
+          }
+          syncLocalAuthToNative();
+          return { user: profile };
+        }
+
+        const googleAccessToken = hashParams.get('google_access_token') || searchParams.get('google_access_token');
+        if (googleAccessToken) {
+          const res = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
+            headers: { Authorization: `Bearer ${googleAccessToken}` }
+          });
+          if (!res.ok) {
+            throw new Error(`Failed to fetch Google profile (${res.status}).`);
+          }
+          const profile = await res.json();
+          if (!profile || !profile.email) {
+            throw new Error('Google userinfo response did not include an email.');
+          }
+          if (typeof window.handleGoogleProfileSuccess === 'function') {
+            await window.handleGoogleProfileSuccess(profile);
+          }
+          syncLocalAuthToNative();
+          return { user: profile };
+        }
+
+        if (!client) return null;
 
         const code = searchParams.get('code');
         if (code && typeof client.auth.exchangeCodeForSession === 'function') {
@@ -538,25 +597,12 @@
           });
         }
 
-        // 1b. Native Fallback: Chrome Custom Tab OAuth via Supabase (works even if Credential Manager SHA-1 / Play Services account sheet fails)
-        const client = getSupabase();
-        if (client?.auth && typeof nativePlugin.openCustomTab === 'function') {
+        // 1b. Native Fallback: Open Routemate's own Chrome Custom Tab Google Sign-In bridge
+        // (avoids Supabase Site URL localhost:3000 redirects completely and uses www.routemate.pro GIS Web Client)
+        if (typeof nativePlugin.openCustomTab === 'function') {
           try {
-            console.log('🌐 [GOOGLE AUTH] Falling back to Chrome Custom Tab OAuth:', NATIVE_REDIRECT_URL);
-            const { data, error } = await client.auth.signInWithOAuth({
-              provider: 'google',
-              options: {
-                redirectTo: NATIVE_REDIRECT_URL,
-                skipBrowserRedirect: true,
-                queryParams: {
-                  prompt: 'select_account',
-                  access_type: 'offline'
-                }
-              }
-            });
-            if (error || !data?.url) {
-              throw new Error(error?.message || 'Could not generate Supabase Google OAuth URL.');
-            }
+            const bridgeUrl = `https://www.routemate.pro/google-app-auth?ts=${Date.now()}`;
+            console.log('🌐 [GOOGLE AUTH] Falling back to Chrome Custom Tab Google Bridge:', bridgeUrl);
 
             return await new Promise((resolve, reject) => {
               let settled = false;
@@ -601,7 +647,7 @@
                     cleanup();
                     const credReason = nativeErr?.message ? `CredentialManager: ${nativeErr.message}` : '';
                     const tabErr = new Error(
-                      `Browser OAuth closed without completing callback (${NATIVE_REDIRECT_URL}).${credReason ? ' | ' + credReason : ''}`
+                      `Google browser sign-in closed before finishing.${credReason ? ' | ' + credReason : ''}`
                     );
                     tabErr.code = 'OAUTH_CALLBACK_MISSING';
                     reject(tabErr);
@@ -629,7 +675,7 @@
                 }
               }, 120000);
 
-              nativePlugin.openCustomTab({ url: data.url }).catch((tabErr) => {
+              nativePlugin.openCustomTab({ url: bridgeUrl }).catch((tabErr) => {
                 if (!settled) {
                   settled = true;
                   cleanup();
