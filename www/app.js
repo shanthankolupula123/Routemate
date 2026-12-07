@@ -153,6 +153,9 @@
       isLoading: false
     }
   };
+  if (typeof window !== 'undefined') {
+    window.state = state;
+  }
 
   // Key Stops on Hyderabad ➔ Jangaon NH163 Corridor
   const CORRIDOR_STOPS = [
@@ -3854,6 +3857,9 @@
       if (riderScreen) riderScreen.classList.add('hidden');
       if (driverScreen) driverScreen.classList.remove('hidden');
 
+      state.driverOnline = true;
+      unlockDriverAudioAndNotifications();
+
       initMapWidget('driverInteractiveMap', 'driver');
       setTimeout(() => {
         state.maps.driver?.invalidateSize();
@@ -3862,7 +3868,11 @@
         }
       }, 150);
 
-      // Check KYC status to gate operational access
+      // Immediately start radar if KYC & vehicle are already verified locally, then refresh KYC in background
+      if (state.kyc?.status === 'approved' && Array.isArray(state.approvedVehicleTypes) && state.approvedVehicleTypes.length > 0) {
+        renderDriverActiveVehicleCard();
+        startDriverRadar();
+      }
       checkDriverKycStatus();
       setActiveNavPill('drive');
     }
@@ -4627,14 +4637,14 @@
       return;
     }
 
-    // Pass live GPS locator, 15km geo-radius, active vehicle type, and remaining seats to matching engine
+    // Pass live GPS locator, corridor-wide geo radius (150km), active vehicle type, and remaining seats to matching engine
     window.db.matching.startDriverPolling(
       state.currentUser,
       (rides) => {
         const currentRemCap = getDriverRemainingCapacity();
         state.incomingRides = rides.filter(r => {
           if (state.declinedRideIds.has(r.id)) return false;
-          if (String(r.vehicleType || 'bike').toLowerCase() !== activeVehType) return false;
+          if (String(r.vehicleType || 'bike').trim().toLowerCase() !== activeVehType) return false;
           if ((r.seatsBooked || 1) > currentRemCap) return false;
           return true;
         });
@@ -4643,7 +4653,7 @@
       },
       {
         getDriverGPS: () => state.userGPS,
-        maxRadiusKm: 15,
+        maxRadiusKm: 150,
         activeVehicleType: activeVehType,
         remainingSeats: remSeats
       }
@@ -4688,7 +4698,7 @@
       state.incomingRides.forEach(ride => {
         const createdMs = ride.createdMs || (ride.createdAt ? new Date(ride.createdAt).getTime() : now);
         const elapsedSec = Math.max(0, Math.floor((now - createdMs) / 1000));
-        const remSec = Math.max(0, 60 - elapsedSec);
+        const remSec = Math.max(0, 120 - elapsedSec);
 
         if (remSec <= 0) {
           hasExpired = true;
@@ -4698,17 +4708,23 @@
         } else {
           const txtEl = document.getElementById(`driver-ride-timer-txt-${ride.id}`);
           const barEl = document.getElementById(`driver-ride-timer-bar-${ride.id}`);
+          const popTxt = document.getElementById(`popup-ride-timer-txt-${ride.id}`);
+          const popBar = document.getElementById(`popup-ride-timer-bar-${ride.id}`);
           if (txtEl) {
             txtEl.textContent = `${remSec}s`;
             if (remSec <= 15) {
               txtEl.className = 'text-xs font-black text-rose-600 animate-pulse';
             }
           }
+          if (popTxt) popTxt.textContent = `${remSec}s`;
           if (barEl) {
-            barEl.style.width = `${Math.min(100, (remSec / 60) * 100)}%`;
+            barEl.style.width = `${Math.min(100, (remSec / 120) * 100)}%`;
             if (remSec <= 15) {
               barEl.className = 'h-full bg-rose-500 rounded-full transition-all duration-1000 animate-pulse';
             }
+          }
+          if (popBar) {
+            popBar.style.width = `${Math.min(100, (remSec / 120) * 100)}%`;
           }
         }
       });
@@ -4716,12 +4732,98 @@
       if (hasExpired) {
         state.incomingRides = state.incomingRides.filter(r => {
           const createdMs = r.createdMs || (r.createdAt ? new Date(r.createdAt).getTime() : now);
-          return (now - createdMs) < 60000;
+          return Math.max(0, now - createdMs) < 120000;
         });
+        if (state.incomingRides.length === 0) closeIncomingRidePopup();
         renderDriverIncomingCards(state.incomingRides);
       }
     }, 1000);
   }
+
+  let activePopupRideId = null;
+  window.closeIncomingRidePopup = function () {
+    activePopupRideId = null;
+    const modal = document.getElementById('incomingRidePopupModal');
+    if (modal) modal.classList.add('hidden');
+  };
+
+  window.showDriverIncomingRidePopup = function (ride) {
+    if (!ride || !ride.id) return;
+    if (!state.driverOnline || state.declinedRideIds.has(ride.id)) return;
+    if (activePopupRideId === ride.id) return;
+
+    const activeVehType = String(state.driverActiveVehicleType || (state.driverActiveVehicle?.vehicle_type) || 'bike').trim().toLowerCase();
+    const reqVehType = String(ride.vehicleType || 'bike').trim().toLowerCase();
+    if (reqVehType !== activeVehType) return;
+
+    const modal = document.getElementById('incomingRidePopupModal');
+    const card = document.getElementById('incomingRidePopupCard');
+    if (!modal || !card) return;
+
+    activePopupRideId = ride.id;
+    const createdMs = ride.createdMs || (ride.createdAt ? new Date(ride.createdAt).getTime() : Date.now());
+    const elapsedSec = Math.max(0, Math.floor((Date.now() - createdMs) / 1000));
+    const remSec = Math.max(5, 120 - elapsedSec);
+    const vehIcon = reqVehType === 'car' ? '🚗' : (reqVehType === 'auto' ? '🛺' : '🛵');
+    const distPickup = (ride.proximityKm !== undefined && ride.proximityKm !== null) ? `${ride.proximityKm} km away` : 'Nearby Pickup';
+
+    card.innerHTML = `
+      <div class="p-4 sm:p-5 bg-gradient-to-br from-emerald-950 via-slate-900 to-blue-950 space-y-3.5">
+        <div class="flex items-center justify-between gap-2">
+          <div class="flex items-center gap-2">
+            <span class="w-3 h-3 rounded-full bg-emerald-400 animate-ping"></span>
+            <span class="text-xs font-black uppercase tracking-wider text-emerald-300">
+              ${vehIcon} New ${reqVehType.toUpperCase()} Ride Request
+            </span>
+          </div>
+          <span class="px-2.5 py-1 rounded-full bg-white/10 text-[11px] font-black text-cyan-200">
+            <span id="popup-ride-timer-txt-${ride.id}">${remSec}s</span>
+          </span>
+        </div>
+
+        <div class="w-full h-1.5 bg-white/10 rounded-full overflow-hidden">
+          <div id="popup-ride-timer-bar-${ride.id}" class="h-full bg-emerald-400 rounded-full transition-all duration-1000" style="width: ${(remSec / 120) * 100}%"></div>
+        </div>
+
+        <div class="flex items-center justify-between bg-white/5 border border-white/10 rounded-2xl p-3">
+          <div class="flex items-center gap-3 min-w-0">
+            <img src="${ride.riderAvatar || getInitialsAvatarSvg(ride.riderName || 'Commuter', 100)}" alt="${escapeHtml(ride.riderName || 'Commuter')}" class="w-11 h-11 rounded-full object-cover border-2 border-emerald-400 flex-shrink-0" />
+            <div class="min-w-0">
+              <h4 class="text-sm font-black text-white truncate">${escapeHtml(ride.riderName || 'Commuter')}</h4>
+              <p class="text-[11px] font-bold text-emerald-300">${distPickup} • 💺 ${ride.seatsBooked || 1} Seat</p>
+            </div>
+          </div>
+          <div class="text-right flex-shrink-0">
+            <p class="text-xl font-black text-emerald-300">₹${ride.fare}</p>
+            <p class="text-[10px] font-bold text-slate-300">${ride.distance || '--'} km</p>
+          </div>
+        </div>
+
+        <div class="space-y-1.5 text-xs bg-black/25 rounded-2xl p-3 border border-white/10">
+          <div class="flex items-start gap-2">
+            <span class="w-2 h-2 rounded-full bg-emerald-400 mt-1.5 flex-shrink-0"></span>
+            <p class="text-slate-100 leading-snug"><strong class="text-emerald-300">Pickup:</strong> ${escapeHtml(ride.pickup)}</p>
+          </div>
+          <div class="flex items-start gap-2">
+            <span class="w-2 h-2 rounded-full bg-cyan-400 mt-1.5 flex-shrink-0"></span>
+            <p class="text-slate-100 leading-snug"><strong class="text-cyan-300">Drop:</strong> ${escapeHtml(ride.drop || 'Destination')}</p>
+          </div>
+        </div>
+
+        <div class="grid grid-cols-3 gap-2 pt-1">
+          <button type="button" onclick="declineDriverRide('${ride.id}'); closeIncomingRidePopup();" class="col-span-1 py-3 rounded-2xl bg-white/10 hover:bg-rose-600/80 text-white text-xs font-black transition cursor-pointer active:scale-95">
+            Decline
+          </button>
+          <button type="button" onclick="closeIncomingRidePopup(); acceptDriverRide('${ride.id}');" class="col-span-2 py-3 rounded-2xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-sm font-black shadow-lg flex items-center justify-center gap-1.5 transition cursor-pointer active:scale-95">
+            <span>Accept Ride</span>
+          </button>
+        </div>
+      </div>
+    `;
+
+    modal.classList.remove('hidden');
+    if (window.lucide) lucide.createIcons();
+  };
 
   function renderDriverIncomingCards(rides) {
     const container = document.getElementById('incomingRidesContainer');
@@ -4731,14 +4833,20 @@
     const now = Date.now();
     const validRides = (rides || []).filter(r => {
       const createdMs = r.createdMs || (r.createdAt ? new Date(r.createdAt).getTime() : now);
-      if ((now - createdMs) >= 60000) return false;
-      // Geo-Radius Proximity Filtering: Only allow pickups within 15 km of driver's live GPS
+      if (Math.max(0, now - createdMs) >= 120000) return false;
+      // Corridor-wide Geo-Radius Filtering (up to 150 km across Telangana hubs)
       if (state.userGPS && r.pickupLat && r.pickupLng) {
         const distKm = calculateProximityKm(state.userGPS.lat, state.userGPS.lng, r.pickupLat, r.pickupLng);
-        if (distKm !== null && distKm > 15) return false;
+        if (distKm !== null && distKm > 150) return false;
       }
       return true;
     });
+
+    if (validRides.length === 0) {
+      closeIncomingRidePopup();
+    } else if (state.mode === 'driver' && state.driverOnline && !activePopupRideId) {
+      showDriverIncomingRidePopup(validRides[0]);
+    }
 
     if (badge) {
       badge.textContent = `${validRides.length} Waiting`;
@@ -4936,10 +5044,11 @@
     }
 
     const createdMs = target.createdMs || (target.createdAt ? new Date(target.createdAt).getTime() : Date.now());
-    const remSec = Math.max(0, 60 - Math.floor((Date.now() - createdMs) / 1000));
+    const remSec = Math.max(0, 120 - Math.max(0, Math.floor((Date.now() - createdMs) / 1000)));
     if (remSec <= 0) {
-      showToast('⏱️ This ride request has expired (60s limit).', 'warning');
+      showToast('⏱️ This ride request has expired.', 'warning');
       state.incomingRides = state.incomingRides.filter(r => r.id !== rideId);
+      closeIncomingRidePopup();
       renderDriverIncomingCards(state.incomingRides);
       return;
     }
@@ -5068,6 +5177,7 @@
           updateRouteLine(state.maps.driver, 'driver');
         }
         playNotificationSound();
+        closeIncomingRidePopup();
 
         // Multi-Ride Pooling: If remaining capacity > 0 for Car/Auto, keep radar active!
         const newRemCap = getDriverRemainingCapacity();
@@ -5100,6 +5210,7 @@
   window.declineDriverRide = function (rideId) {
     state.declinedRideIds.add(rideId);
     state.incomingRides = state.incomingRides.filter(r => r.id !== rideId);
+    if (activePopupRideId === rideId) closeIncomingRidePopup();
     renderDriverIncomingCards(state.incomingRides);
     showToast('Ride request dismissed.', 'info');
   };
@@ -7672,7 +7783,49 @@
   }
   window.showToast = showToast;
 
+  let driverAudioCtx = null;
+  function unlockDriverAudioAndNotifications() {
+    try {
+      const Ctx = window.AudioContext || window.webkitAudioContext;
+      if (Ctx && !driverAudioCtx) {
+        driverAudioCtx = new Ctx();
+      }
+      if (driverAudioCtx && driverAudioCtx.state === 'suspended') {
+        driverAudioCtx.resume().catch(() => {});
+      }
+    } catch (e) {}
+
+    try {
+      if ('Notification' in window && Notification.permission === 'default') {
+        Notification.requestPermission().catch(() => {});
+      }
+    } catch (e) {}
+  }
+
   function playNotificationSound() {
+    // Synthesized crisp two-tone alert chime (works reliably offline without external CDN lag)
+    try {
+      const Ctx = window.AudioContext || window.webkitAudioContext;
+      if (Ctx) {
+        if (!driverAudioCtx) driverAudioCtx = new Ctx();
+        if (driverAudioCtx.state === 'suspended') driverAudioCtx.resume().catch(() => {});
+        const now = driverAudioCtx.currentTime;
+        [880, 1174.66].forEach((freq, idx) => {
+          const osc = driverAudioCtx.createOscillator();
+          const gain = driverAudioCtx.createGain();
+          osc.type = 'sine';
+          osc.frequency.setValueAtTime(freq, now + idx * 0.14);
+          gain.gain.setValueAtTime(0.001, now + idx * 0.14);
+          gain.gain.exponentialRampToValueAtTime(0.22, now + idx * 0.14 + 0.03);
+          gain.gain.exponentialRampToValueAtTime(0.001, now + idx * 0.14 + 0.25);
+          osc.connect(gain);
+          gain.connect(driverAudioCtx.destination);
+          osc.start(now + idx * 0.14);
+          osc.stop(now + idx * 0.14 + 0.26);
+        });
+      }
+    } catch (e) {}
+
     const audio = document.getElementById('audioNotification');
     if (audio) {
       audio.currentTime = 0;
@@ -10216,6 +10369,17 @@
           state.wallet.balance = newBal;
           if (result?.creditResult?.wallet_transactions) {
             state.wallet.transactions = result.creditResult.wallet_transactions;
+          }
+          if (state.currentUser) {
+            state.currentUser.wallet_balance = newBal;
+            if (result?.creditResult?.wallet_transactions) {
+              state.currentUser.wallet_transactions = result.creditResult.wallet_transactions;
+            }
+            if (window.db?.auth?.persistLocalUser) {
+              window.db.auth.persistLocalUser(state.currentUser);
+            } else {
+              try { localStorage.setItem('routemate_user', JSON.stringify(state.currentUser)); } catch (e) {}
+            }
           }
 
           updateWalletDisplays();

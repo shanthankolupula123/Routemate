@@ -2199,7 +2199,7 @@
       const requestId = reqData.id || ('REQ-' + Math.floor(100000 + Math.random() * 900000));
       const fare = Math.round(Number(reqData.fare) || 110);
       const dist = Math.round(Number(reqData.distance) || 84);
-      const vehicleType = reqData.vehicleType || 'bike';
+      const vehicleType = String(reqData.vehicleType || reqData.vehicle_type || 'bike').trim().toLowerCase();
       const rName = reqData.riderName || 'Commuter';
       const seatsBooked = Math.max(1, Number(reqData.seatsBooked || reqData.seats_booked || reqData.seats || 1));
 
@@ -2319,14 +2319,23 @@
       if (client) {
         try {
           const radarChannel = client.channel('routemate-radar-feed');
-          radarChannel.send({
+          const bcPayload = {
             type: 'broadcast',
             event: 'new_ride_broadcast',
             payload: {
-              row: dbRow,
+              row: resp.data?.[0] || dbRow,
               ride: activeRide
             }
-          });
+          };
+          if (typeof radarChannel.httpSend === 'function') {
+            radarChannel.httpSend('new_ride_broadcast', bcPayload.payload).catch(() => {});
+          } else {
+            radarChannel.subscribe((status) => {
+              if (status === 'SUBSCRIBED') {
+                radarChannel.send(bcPayload).catch(() => {});
+              }
+            });
+          }
           console.log('⚡ [REALTIME BROADCAST SENT]:', requestId);
         } catch (bcErr) {
           console.warn('Realtime broadcast dispatch notice:', bcErr.message);
@@ -2500,7 +2509,7 @@
       console.log('📡 [ROUTEMATE DRIVER] Starting Realtime + Radar Polling for user:', currentUser?.name);
 
       let activeSearchingRides = [];
-      const maxRadiusKm = Number(options?.maxRadiusKm || 15);
+      const maxRadiusKm = Number(options?.maxRadiusKm || 150);
 
       const getDriverLocation = () => {
         if (typeof options?.getDriverGPS === 'function') {
@@ -2518,14 +2527,45 @@
         }
       };
 
-      const notifyDriverArrival = (rideId) => {
-        if (this._lastAlertRideId !== rideId) {
-          this._lastAlertRideId = rideId;
-          if (typeof window.playNotificationSound === 'function') {
-            window.playNotificationSound();
-          }
-          if (typeof navigator !== 'undefined' && navigator.vibrate) {
-            try { navigator.vibrate([200, 100, 200]); } catch (e) {}
+      const notifyDriverArrival = (ride) => {
+        const rideId = typeof ride === 'string' ? ride : ride?.id;
+        if (!rideId || this._lastAlertRideId === rideId) return;
+        this._lastAlertRideId = rideId;
+
+        if (typeof window.playNotificationSound === 'function') {
+          window.playNotificationSound();
+        }
+        if (typeof navigator !== 'undefined' && navigator.vibrate) {
+          try { navigator.vibrate([300, 120, 300, 120, 400]); } catch (e) {}
+        }
+        if (typeof ride === 'object' && typeof window.showDriverIncomingRidePopup === 'function') {
+          window.showDriverIncomingRidePopup(ride);
+        }
+
+        // System / background local notification (Android heads-up + Web Notification fallback)
+        if (typeof ride === 'object') {
+          const vehLabel = String(ride.vehicleType || 'bike').toUpperCase();
+          const title = `🔔 New ${vehLabel} Ride Request (₹${ride.fare})`;
+          const body = `${ride.pickup || 'Pickup'} ➔ ${ride.drop || 'Destination'} (${ride.distance || '--'} km)`;
+          try {
+            const nativePlugin = getNativeAuthPlugin();
+            if (nativePlugin && typeof nativePlugin.showIncomingRideNotification === 'function') {
+              nativePlugin.showIncomingRideNotification({ title, body, rideId: String(rideId) }).catch(() => {});
+            } else if (typeof window !== 'undefined' && 'Notification' in window && Notification.permission === 'granted') {
+              new Notification(title, { body, tag: `ride_${rideId}` });
+            }
+          } catch (e) {}
+          if (typeof window.pushUserNotification === 'function') {
+            window.pushUserNotification({
+              id: `notif_incoming_${rideId}`,
+              type: 'ride',
+              title,
+              message: body,
+              timestamp: new Date().toISOString(),
+              icon: 'radio',
+              iconBg: 'bg-emerald-100 text-emerald-800',
+              action: { label: 'View Ride', tab: 'drive' }
+            });
           }
         }
       };
@@ -2537,9 +2577,10 @@
         let notes = {};
         try { notes = typeof row.notes === 'string' ? JSON.parse(row.notes || '{}') : (row.notes || {}); } catch (e) {}
 
-        // Enforce strict 60-second request lifetime
+        // Guard against clock skew between rider and driver devices; expire cleanly after 120s
         const createdMs = new Date(row.created_at || notes.createdAt || Date.now()).getTime();
-        const isExpired = (Date.now() - createdMs) > 60000;
+        const ageMs = Math.max(0, Date.now() - createdMs);
+        const isExpired = ageMs > 120000;
 
         const isCompleted = isExpired || row.status === 'completed' || row.status === 'cancelled' ||
                             notes.status === 'driver_accepted' || notes.status === 'ride_started' ||
@@ -2552,9 +2593,9 @@
         const normalized = normalizeRideData(row);
         if (!normalized) return;
 
-        // Strict Vehicle Mode Filter (Bike drivers NEVER receive Car/Auto requests; Car drivers only see Car requests; Auto drivers only see Auto requests)
-        const driverActiveType = String(options?.activeVehicleType || currentUser?.activeVehicleType || '').toLowerCase();
-        const reqVehicleType = String(normalized.vehicleType || 'bike').toLowerCase();
+        // Strict Vehicle Mode Filter (case-insensitive normalization: 'Bike' === 'bike')
+        const driverActiveType = String(options?.activeVehicleType || currentUser?.activeVehicleType || '').trim().toLowerCase();
+        const reqVehicleType = String(normalized.vehicleType || 'bike').trim().toLowerCase();
         if (driverActiveType && reqVehicleType !== driverActiveType) {
           removeRideById(normalized.id);
           return;
@@ -2567,7 +2608,7 @@
           return;
         }
 
-        // Geo-Radius Proximity Filtering (within 10-15 km of driver's live GPS)
+        // Corridor-Wide Geo Proximity (150km default) with distance badge
         const driverLoc = getDriverLocation();
         if (driverLoc && driverLoc.lat && driverLoc.lng && normalized.pickupLat && normalized.pickupLng) {
           const distKm = calculateProximityKm(driverLoc.lat, driverLoc.lng, normalized.pickupLat, normalized.pickupLng);
@@ -2583,7 +2624,7 @@
         if (existsIdx === -1) {
           activeSearchingRides.unshift(normalized);
           triggerUpdate();
-          notifyDriverArrival(normalized.id);
+          notifyDriverArrival(normalized);
           console.log('⚡ [INSTANT CARD ADDED TO DRIVER FEED]:', normalized.id);
         } else {
           activeSearchingRides[existsIdx] = normalized;
@@ -2603,9 +2644,9 @@
 
       const fetchRides = async () => {
         try {
-          // Strictly query requests created within the last 60 seconds
-          const recentCutoff = new Date(Date.now() - 60000).toISOString();
-          const resp = await supabaseRest(`rides?select=*&status=neq.cancelled&status=neq.completed&created_at=gte.${recentCutoff}&order=created_at.desc&limit=15`);
+          // Query active searching requests created within the last 3 minutes (avoids device clock-skew misses)
+          const recentCutoff = new Date(Date.now() - 180000).toISOString();
+          const resp = await supabaseRest(`rides?select=*&status=neq.cancelled&status=neq.completed&created_at=gte.${recentCutoff}&order=created_at.desc&limit=20`);
 
           if (!resp.ok || !Array.isArray(resp.data)) return;
 
@@ -2618,9 +2659,10 @@
             let notes = {};
             try { notes = JSON.parse(row.notes || '{}'); } catch (e) {}
 
-            // Exclude if expired (older than 60s)
+            // Exclude if expired (older than 120s, clock-skew safe)
             const createdMs = new Date(row.created_at || notes.createdAt || 0).getTime();
-            if (now - createdMs > 60000) continue;
+            const ageMs = Math.max(0, now - createdMs);
+            if (ageMs > 120000) continue;
 
             const isCompleted = row.status === 'completed' || row.status === 'cancelled' ||
                                 notes.status === 'driver_accepted' || notes.status === 'ride_started' ||
@@ -2635,9 +2677,9 @@
             const normalized = normalizeRideData(row);
             if (!normalized) continue;
 
-            // Strict Vehicle Mode Filter (Bike drivers NEVER receive Car/Auto requests; Car drivers only see Car requests; Auto drivers only see Auto requests)
-            const driverActiveType = String(options?.activeVehicleType || currentUser?.activeVehicleType || '').toLowerCase();
-            const reqVehicleType = String(normalized.vehicleType || 'bike').toLowerCase();
+            // Strict Vehicle Mode Filter (case-insensitive normalization)
+            const driverActiveType = String(options?.activeVehicleType || currentUser?.activeVehicleType || '').trim().toLowerCase();
+            const reqVehicleType = String(normalized.vehicleType || 'bike').trim().toLowerCase();
             if (driverActiveType && reqVehicleType !== driverActiveType) {
               continue;
             }
@@ -2648,12 +2690,12 @@
               continue;
             }
 
-            // Geo-Radius Proximity Filtering (within 10-15 km of driver's live GPS)
+            // Corridor-Wide Geo Proximity (150km default) with distance badge
             if (driverLoc && driverLoc.lat && driverLoc.lng && normalized.pickupLat && normalized.pickupLng) {
               const distKm = calculateProximityKm(driverLoc.lat, driverLoc.lng, normalized.pickupLat, normalized.pickupLng);
               normalized.proximityKm = distKm;
               if (distKm !== null && distKm > maxRadiusKm) {
-                continue; // Skip rides outside driver's 15km live radius
+                continue;
               }
             }
 
@@ -2664,7 +2706,7 @@
           triggerUpdate();
 
           if (activeSearchingRides.length > 0) {
-            notifyDriverArrival(activeSearchingRides[0].id);
+            notifyDriverArrival(activeSearchingRides[0]);
           }
         } catch (err) {
           console.warn('Driver poll error:', err);

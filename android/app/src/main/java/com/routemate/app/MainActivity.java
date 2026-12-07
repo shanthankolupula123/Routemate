@@ -1,21 +1,42 @@
 package com.routemate.app;
 
+import android.Manifest;
+import android.content.ActivityNotFoundException;
 import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
 import android.webkit.CookieManager;
+import android.webkit.WebResourceRequest;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
+import android.widget.Toast;
+
+import androidx.core.app.ActivityCompat;
+import androidx.core.content.ContextCompat;
 
 import com.getcapacitor.BridgeActivity;
+import com.getcapacitor.BridgeWebViewClient;
+
+import java.util.Arrays;
+import java.util.HashSet;
+import java.util.Set;
 
 public class MainActivity extends BridgeActivity {
+
+    private static final Set<String> UPI_PAYMENT_SCHEMES = new HashSet<>(Arrays.asList(
+            "upi", "tez", "phonepe", "paytmmp", "paytm", "gpay",
+            "bhim", "credpay", "amazonpay", "mobikwik", "freecharge"
+    ));
 
     @Override
     public void onCreate(Bundle savedInstanceState) {
         registerPlugin(RoutemateAuthPlugin.class);
         super.onCreate(savedInstanceState);
         configurePersistentWebStorage();
+        configureUpiWebViewClient();
+        requestNotificationPermissionIfNeeded();
         handleAuthIntent(getIntent());
     }
 
@@ -54,10 +75,93 @@ public class MainActivity extends BridgeActivity {
                 WebSettings settings = webView.getSettings();
                 settings.setDomStorageEnabled(true);
                 settings.setDatabaseEnabled(true);
+                settings.setJavaScriptCanOpenWindowsAutomatically(true);
+                settings.setSupportMultipleWindows(false);
             }
             cookieManager.flush();
         } catch (Exception ignored) {
             // Best-effort configuration; native SharedPreferences backup guarantees session persistence.
+        }
+    }
+
+    private void configureUpiWebViewClient() {
+        try {
+            if (getBridge() == null || getBridge().getWebView() == null) return;
+            WebView webView = getBridge().getWebView();
+            webView.setWebViewClient(new BridgeWebViewClient(getBridge()) {
+                @Override
+                public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+                    Uri uri = request != null ? request.getUrl() : null;
+                    if (uri != null && handleExternalPaymentUri(view, uri)) {
+                        return true;
+                    }
+                    return super.shouldOverrideUrlLoading(view, request);
+                }
+
+                @SuppressWarnings("deprecation")
+                @Override
+                public boolean shouldOverrideUrlLoading(WebView view, String url) {
+                    if (url != null) {
+                        Uri uri = Uri.parse(url);
+                        if (handleExternalPaymentUri(view, uri)) {
+                            return true;
+                        }
+                    }
+                    return super.shouldOverrideUrlLoading(view, url);
+                }
+            });
+        } catch (Exception ignored) {
+        }
+    }
+
+    private boolean handleExternalPaymentUri(WebView view, Uri uri) {
+        String urlStr = uri.toString();
+        String scheme = uri.getScheme() != null ? uri.getScheme().toLowerCase() : "";
+
+        if ("intent".equals(scheme)) {
+            try {
+                Intent intent = Intent.parseUri(urlStr, Intent.URI_INTENT_SCHEME);
+                if (intent != null) {
+                    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    if (intent.resolveActivity(getPackageManager()) != null) {
+                        startActivity(intent);
+                        return true;
+                    }
+                    String fallbackUrl = intent.getStringExtra("browser_fallback_url");
+                    if (fallbackUrl != null && !fallbackUrl.isEmpty() && view != null) {
+                        view.loadUrl(fallbackUrl);
+                        return true;
+                    }
+                }
+            } catch (Exception ignored) {
+            }
+            runOnUiThread(() -> Toast.makeText(MainActivity.this, "No compatible UPI app found on this device.", Toast.LENGTH_SHORT).show());
+            return true;
+        }
+
+        if (UPI_PAYMENT_SCHEMES.contains(scheme)) {
+            try {
+                Intent intent = new Intent(Intent.ACTION_VIEW, uri);
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                startActivity(intent);
+            } catch (ActivityNotFoundException e) {
+                runOnUiThread(() -> Toast.makeText(MainActivity.this, "Selected UPI app is not installed. Try another UPI option or enter UPI ID.", Toast.LENGTH_SHORT).show());
+            } catch (Exception ignored) {
+            }
+            return true;
+        }
+
+        return false;
+    }
+
+    private void requestNotificationPermissionIfNeeded() {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                    ActivityCompat.requestPermissions(this, new String[]{Manifest.permission.POST_NOTIFICATIONS}, 2104);
+                }
+            }
+        } catch (Exception ignored) {
         }
     }
 

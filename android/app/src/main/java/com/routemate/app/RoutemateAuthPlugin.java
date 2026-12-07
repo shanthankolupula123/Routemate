@@ -1,7 +1,11 @@
 package com.routemate.app;
 
 import android.app.Activity;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
 import android.content.Context;
+import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
@@ -14,6 +18,7 @@ import android.util.Log;
 
 import androidx.annotation.NonNull;
 import androidx.browser.customtabs.CustomTabsIntent;
+import androidx.core.app.NotificationCompat;
 import androidx.core.content.ContextCompat;
 import androidx.credentials.Credential;
 import androidx.credentials.CredentialManager;
@@ -323,5 +328,59 @@ public class RoutemateAuthPlugin extends Plugin {
         pendingCallbackUrl = null;
         getPrefs().edit().clear().commit();
         call.resolve();
+    }
+
+    @PluginMethod
+    public void showIncomingRideNotification(PluginCall call) {
+        String title = call.getString("title", "New Incoming Ride Request!");
+        String body = call.getString("body", "Tap to view pickup, drop & accept ride.");
+        String rideId = call.getString("rideId", String.valueOf(System.currentTimeMillis()));
+
+        try {
+            Context ctx = getContext();
+            NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm == null) {
+                call.resolve();
+                return;
+            }
+
+            String channelId = "routemate_ride_alerts";
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                NotificationChannel channel = new NotificationChannel(
+                        channelId,
+                        "Incoming Ride Requests",
+                        NotificationManager.IMPORTANCE_HIGH
+                );
+                channel.setDescription("Real-time incoming commuter ride alerts for online drivers");
+                channel.enableVibration(true);
+                channel.setVibrationPattern(new long[]{0, 300, 120, 300});
+                nm.createNotificationChannel(channel);
+            }
+
+            Intent launchIntent = new Intent(ctx, MainActivity.class);
+            launchIntent.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+            int flags = Build.VERSION.SDK_INT >= Build.VERSION_CODES.M
+                    ? (PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE)
+                    : PendingIntent.FLAG_UPDATE_CURRENT;
+            PendingIntent pendingIntent = PendingIntent.getActivity(ctx, rideId.hashCode(), launchIntent, flags);
+
+            int iconRes = ctx.getApplicationInfo().icon;
+            NotificationCompat.Builder builder = new NotificationCompat.Builder(ctx, channelId)
+                    .setSmallIcon(iconRes != 0 ? iconRes : android.R.drawable.ic_dialog_info)
+                    .setContentTitle(title)
+                    .setContentText(body)
+                    .setStyle(new NotificationCompat.BigTextStyle().bigText(body))
+                    .setPriority(NotificationCompat.PRIORITY_HIGH)
+                    .setCategory(NotificationCompat.CATEGORY_CALL)
+                    .setDefaults(NotificationCompat.DEFAULT_ALL)
+                    .setAutoCancel(true)
+                    .setContentIntent(pendingIntent);
+
+            nm.notify(Math.abs(rideId.hashCode()) + 1000, builder.build());
+            call.resolve();
+        } catch (Exception e) {
+            Log.w(TAG, "Unable to show local ride notification", e);
+            call.resolve();
+        }
     }
 }

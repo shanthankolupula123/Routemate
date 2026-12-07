@@ -7,9 +7,81 @@ const RAZORPAY_CONFIG = {
   currency: 'INR',
   brandName: 'Routemate P2P Ride-Sharing',
   brandColor: '#0052CC',
+  logoUrl: 'https://www.routemate.pro/app-logo.png',
   createOrderEndpoint: '/api/create-order',
   verifyPaymentEndpoint: '/api/verify-payment'
 };
+
+function normalizeRazorpayContact(rawPhone) {
+  const digits = String(rawPhone || '').replace(/\D/g, '');
+  if (digits.length >= 10) {
+    return '+91' + digits.slice(-10);
+  }
+  return '+919848012345';
+}
+
+function buildRazorpayCheckoutOptions({
+  orderData,
+  name,
+  description,
+  prefillUser = {},
+  notes = {},
+  handler,
+  ondismiss
+}) {
+  const currentUser = (typeof window !== 'undefined' && window.state && window.state.currentUser) || {};
+  const customerName = String(prefillUser.name || currentUser.name || 'Routemate User').trim();
+  const customerEmail = String(prefillUser.email || currentUser.email || 'user@routemate.pro').trim();
+  const customerContact = normalizeRazorpayContact(prefillUser.phone || prefillUser.contact || currentUser.phone);
+
+  return {
+    key: RAZORPAY_CONFIG.keyId,
+    amount: orderData.amount,
+    currency: orderData.currency || RAZORPAY_CONFIG.currency,
+    order_id: orderData.order_id,
+    name: name || RAZORPAY_CONFIG.brandName,
+    description: description || 'Routemate Payment',
+    image: RAZORPAY_CONFIG.logoUrl,
+    prefill: {
+      name: customerName,
+      email: customerEmail,
+      contact: customerContact
+    },
+    method: {
+      upi: true,
+      card: true,
+      netbanking: true,
+      wallet: true,
+      emi: false,
+      paylater: false
+    },
+    upi: {
+      flow: 'intent'
+    },
+    config: {
+      display: {
+        blocks: {
+          upi_block: {
+            name: 'Pay via UPI (GPay / PhonePe / Paytm / UPI ID)',
+            instruments: [{ method: 'upi' }]
+          }
+        },
+        sequence: ['block.upi_block'],
+        preferences: {
+          show_default_blocks: true
+        }
+      }
+    },
+    notes,
+    theme: {
+      color: RAZORPAY_CONFIG.brandColor
+    },
+    handler,
+    modal: {
+      ondismiss
+    }
+  };
+}
 
 const routematePayment = {
   // Check if Razorpay Checkout script is loaded
@@ -118,24 +190,13 @@ const routematePayment = {
 
       console.log('✅ Razorpay order created for wallet recharge:', orderData.order_id);
 
-      // STEP 2: FRONTEND - Open Razorpay Modal with order_id
-      const options = {
-        key: RAZORPAY_CONFIG.keyId,
-        amount: orderData.amount,
-        currency: orderData.currency,
-        order_id: orderData.order_id,
+      // STEP 2: FRONTEND - Open Razorpay Modal with UPI enabled & normalized customer prefill
+      const options = buildRazorpayCheckoutOptions({
+        orderData,
         name: 'Routemate Driver Wallet',
         description: `Wallet Top-Up (+₹${rechargeAmount})`,
-        image: 'app-logo.png',
-        prefill: {
-          name: (user && user.name) || (window.state?.currentUser?.name) || 'Verified Driver',
-          email: (user && user.email) || (window.state?.currentUser?.email) || 'driver@routemate.pro',
-          contact: (user && user.phone) || (window.state?.currentUser?.phone) || '+919848012345'
-        },
+        prefillUser: user || {},
         notes: orderPayload.notes,
-        theme: {
-          color: RAZORPAY_CONFIG.brandColor
-        },
         handler: async function (response) {
           console.log('💳 Razorpay wallet recharge response:', response);
           try {
@@ -162,7 +223,7 @@ const routematePayment = {
 
             console.log('✅ Payment signature verified successfully:', verifyData);
 
-            // STEP 4: BACKEND - Credit Driver Wallet (Instantaneous, No KYC Interruption)
+            // STEP 4: BACKEND - Credit Driver Wallet immediately upon verified payment
             if (window.db?.kyc?.rechargeDriverWallet) {
               const curBal = (typeof user?.wallet_balance === 'number' && !isNaN(user.wallet_balance))
                 ? user.wallet_balance
@@ -172,6 +233,7 @@ const routematePayment = {
 
               const creditRes = await window.db.kyc.rechargeDriverWallet({
                 userId: user?.id || window.state?.currentUser?.id,
+                email: user?.email || window.state?.currentUser?.email || '',
                 amount: rechargeAmount,
                 paymentId: response.razorpay_payment_id,
                 currentBalance: curBal
@@ -201,13 +263,11 @@ const routematePayment = {
             if (onFailure) onFailure(vErr);
           }
         },
-        modal: {
-          ondismiss: function () {
-            console.log('ℹ️ Razorpay checkout modal dismissed by user');
-            if (onFailure) onFailure(new Error('Payment cancelled by user'));
-          }
+        ondismiss: function () {
+          console.log('ℹ️ Razorpay checkout modal dismissed by user');
+          if (onFailure) onFailure(new Error('Payment cancelled by user'));
         }
-      };
+      });
 
       const rzpInstance = new window.Razorpay(options);
 
@@ -283,24 +343,13 @@ const routematePayment = {
 
       console.log('✅ Razorpay order created successfully:', orderData.order_id);
 
-      // STEP 2: FRONTEND - Open Razorpay Modal with order_id
-      const options = {
-        key: RAZORPAY_CONFIG.keyId,
-        amount: orderData.amount,
-        currency: orderData.currency,
-        order_id: orderData.order_id,
+      // STEP 2: FRONTEND - Open Razorpay Modal with UPI enabled & normalized customer prefill
+      const options = buildRazorpayCheckoutOptions({
+        orderData,
         name: RAZORPAY_CONFIG.brandName,
         description: `Fuel Share • ${(ride && ride.pickup) || 'Pickup'} ➔ ${(ride && (ride.drop || ride.drop_location)) || 'Destination'}`,
-        image: 'app-logo.png',
-        prefill: {
-          name: (window.state && window.state.currentUser && window.state.currentUser.name) || 'Verified Commuter',
-          email: 'commuter@routemate.in',
-          contact: (window.state && window.state.currentUser && window.state.currentUser.phone) || '+919848023145'
-        },
+        prefillUser: {},
         notes: orderPayload.notes,
-        theme: {
-          color: RAZORPAY_CONFIG.brandColor
-        },
         handler: async function (response) {
           console.log('💳 Razorpay popup response received:', response);
           try {
@@ -342,13 +391,11 @@ const routematePayment = {
             if (onFailure) onFailure(verifyErr);
           }
         },
-        modal: {
-          ondismiss: function () {
-            console.log('ℹ️ Razorpay checkout modal dismissed by user');
-            if (onFailure) onFailure(new Error('Payment cancelled by user'));
-          }
+        ondismiss: function () {
+          console.log('ℹ️ Razorpay checkout modal dismissed by user');
+          if (onFailure) onFailure(new Error('Payment cancelled by user'));
         }
-      };
+      });
 
       const rzpInstance = new window.Razorpay(options);
 

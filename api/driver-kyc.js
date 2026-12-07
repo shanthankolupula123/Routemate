@@ -1309,28 +1309,34 @@ module.exports = async (req, res) => {
       let txs = [];
 
       try {
-        const profRes = await fetch(`${SUPABASE_URL}/rest/v1/profiles?id=eq.${encodeURIComponent(cleanUserId)}&select=*&limit=1`, {
-          headers: {
-            'apikey': SUPABASE_KEY,
-            'Authorization': `Bearer ${SUPABASE_KEY}`
-          }
-        });
-        if (profRes.ok) {
-          const rows = await profRes.json();
-          if (rows && rows.length > 0) {
-            profileRow = rows[0];
-            try {
-              if (typeof profileRow.role === 'string' && (profileRow.role.startsWith('{') || profileRow.role.includes('{'))) {
-                roleMeta = JSON.parse(profileRow.role);
-              }
-            } catch (e) {}
+        const isUUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(cleanUserId || ''));
+        const cleanEmail = String(body.email || body.userEmail || '').trim().toLowerCase();
+        let rows = [];
+        if (isUUID) {
+          const profRes = await fetch(`${SUPABASE_URL}/rest/v1/profiles?id=eq.${encodeURIComponent(cleanUserId)}&select=*&limit=1`, {
+            headers: { 'apikey': SUPABASE_KEY, 'Authorization': `Bearer ${SUPABASE_KEY}` }
+          });
+          if (profRes.ok) rows = await profRes.json().catch(() => []);
+        }
+        if ((!rows || rows.length === 0) && cleanEmail) {
+          const emailRes = await fetch(`${SUPABASE_URL}/rest/v1/profiles?or=(role.ilike.*${encodeURIComponent(cleanEmail)}*,phone.eq.${encodeURIComponent(cleanEmail)})&select=*&limit=1`, {
+            headers: { 'apikey': SUPABASE_KEY, 'Authorization': `Bearer ${SUPABASE_KEY}` }
+          });
+          if (emailRes.ok) rows = await emailRes.json().catch(() => []);
+        }
+        if (rows && rows.length > 0) {
+          profileRow = rows[0];
+          try {
+            if (typeof profileRow.role === 'string' && (profileRow.role.startsWith('{') || profileRow.role.includes('{'))) {
+              roleMeta = JSON.parse(profileRow.role);
+            }
+          } catch (e) {}
 
-            if (typeof roleMeta.wallet_balance === 'number' && !isNaN(roleMeta.wallet_balance)) {
-              curBal = Number(roleMeta.wallet_balance);
-            }
-            if (Array.isArray(roleMeta.wallet_transactions)) {
-              txs = [...roleMeta.wallet_transactions];
-            }
+          if (typeof roleMeta.wallet_balance === 'number' && !isNaN(roleMeta.wallet_balance)) {
+            curBal = Number(roleMeta.wallet_balance);
+          }
+          if (Array.isArray(roleMeta.wallet_transactions)) {
+            txs = [...roleMeta.wallet_transactions];
           }
         }
       } catch (e) {

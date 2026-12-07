@@ -59,6 +59,15 @@ CREATE POLICY "Allow delete on rides"
   ON public.rides FOR DELETE
   USING (true);
 
+-- Ensure Supabase Realtime receives full row payloads on INSERT and UPDATE for online drivers
+ALTER TABLE public.rides REPLICA IDENTITY FULL;
+DO $$
+BEGIN
+  ALTER PUBLICATION supabase_realtime ADD TABLE public.rides;
+EXCEPTION WHEN OTHERS THEN
+  NULL;
+END $$;
+
 -- 3. ATOMIC RPC FUNCTION FOR RIDE CLAIMS (RACE CONDITION & DB LOCK RESOLUTION)
 -- SECURITY DEFINER ensures execution succeeds even if client session encounters policy conflicts.
 CREATE OR REPLACE FUNCTION public.accept_ride_request(
