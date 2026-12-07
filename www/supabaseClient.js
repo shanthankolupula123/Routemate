@@ -100,11 +100,17 @@
           }
         };
 
+        const isNativeShell = Boolean(
+          typeof window !== 'undefined' && (
+            window.Capacitor?.isNativePlatform?.() ||
+            /\bwv\b/i.test(navigator.userAgent || '')
+          )
+        );
         supabase = window.supabase.createClient(SUPABASE_CONFIG.url, SUPABASE_CONFIG.publishableKey, {
           auth: {
             persistSession: true,
             autoRefreshToken: true,
-            detectSessionInUrl: true,
+            detectSessionInUrl: !isNativeShell,
             storageKey: 'routemate_supabase_auth_token',
             storage: safeStorage
           }
@@ -365,8 +371,23 @@
     async restoreNativeStorage() {
       const plugin = getNativeAuthPlugin();
       if (!plugin || typeof plugin.getItem !== 'function') return false;
+      try {
+        const signedOutRes = await plugin.getItem({ key: 'routemate_signed_out' }).catch(() => null);
+        if (signedOutRes && signedOutRes.value === '1') {
+          window._isUserExplicitSignOut = true;
+          try {
+            window.localStorage.setItem('routemate_signed_out', '1');
+            window.localStorage.removeItem('routemate_user');
+            window.localStorage.removeItem('routemate_supabase_auth_token');
+          } catch (e) {}
+          return false;
+        }
+      } catch (e) {}
+
       let restoredAny = false;
+      let restoredSupabaseToken = null;
       for (const key of NATIVE_PERSIST_KEYS) {
+        if (key === 'routemate_signed_out') continue;
         try {
           const existing = window.localStorage.getItem(key);
           const nativeRes = await plugin.getItem({ key });
@@ -374,12 +395,26 @@
           if (!existing && nativeVal) {
             window.localStorage.setItem(key, nativeVal);
             restoredAny = true;
+            if (key === 'routemate_supabase_auth_token') restoredSupabaseToken = nativeVal;
           } else if (existing && !nativeVal) {
             mirrorSetNative(key, existing);
           }
         } catch (e) {
           console.warn('Native storage sync warning for', key, e);
         }
+      }
+      if (restoredSupabaseToken) {
+        try {
+          const parsedTok = JSON.parse(restoredSupabaseToken);
+          const sessionObj = parsedTok?.currentSession || parsedTok;
+          const client = getSupabase();
+          if (client?.auth && sessionObj?.access_token && sessionObj?.refresh_token) {
+            await client.auth.setSession({
+              access_token: sessionObj.access_token,
+              refresh_token: sessionObj.refresh_token
+            }).catch(() => {});
+          }
+        } catch (e) {}
       }
       if (restoredAny) {
         console.log('🔐 [AUTH PERSIST] Restored session keys from Android SharedPreferences.');
@@ -413,6 +448,18 @@
         if (authTs > 0 && (Date.now() - authTs) > 120000) {
           console.warn('ℹ️ [GOOGLE AUTH] Ignoring stale replayed OAuth callback intent.');
           return null;
+        }
+
+        // User just completed a fresh OAuth login: clear any prior explicit sign-out flag before exchanging tokens
+        const hasCredentialPayload = Boolean(
+          hashParams.get('google_id_token') || searchParams.get('google_id_token') ||
+          hashParams.get('google_access_token') || searchParams.get('google_access_token') ||
+          searchParams.get('code') || hashParams.get('access_token')
+        );
+        if (hasCredentialPayload) {
+          window._isUserExplicitSignOut = false;
+          try { window.localStorage.removeItem('routemate_signed_out'); } catch (e) {}
+          mirrorRemoveNative('routemate_signed_out');
         }
 
         const oauthError = searchParams.get('error_description') || searchParams.get('error') || hashParams.get('error_description') || hashParams.get('error');

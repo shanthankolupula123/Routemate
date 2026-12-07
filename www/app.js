@@ -284,6 +284,11 @@
         window.db.auth.onAuthStateChange(async (event, session) => {
           console.log('👤 [AUTH EVENT]:', event);
           if (session && session.user) {
+            // Never allow background token refresh / stale initial session to re-authenticate after explicit Sign Out
+            if (window._isUserExplicitSignOut || localStorage.getItem('routemate_signed_out') === '1') {
+              console.log('🚫 [AUTH] Blocking background session event while user is signed out:', event);
+              return;
+            }
             window._isUserExplicitSignOut = false;
             if (window._handlingGoogleIdTokenSignIn && event === 'SIGNED_IN') {
               return;
@@ -1558,6 +1563,13 @@
     submitBtn.innerHTML = `<span class="animate-spin inline-block mr-1">⚙️</span> Verifying...`;
 
     try {
+      window._isUserExplicitSignOut = false;
+      try { localStorage.removeItem('routemate_signed_out'); } catch (e) {}
+      try {
+        const plugin = window.Capacitor?.Plugins?.RoutemateAuth;
+        if (plugin?.removeItem) plugin.removeItem({ key: 'routemate_signed_out' }).catch(() => {});
+      } catch (e) {}
+
       const data = await window.db.auth.verifyOtp(state.pendingAuth.email, otp, {
         name: state.pendingAuth.name,
         phone: state.pendingAuth.phone,
@@ -1733,6 +1745,12 @@
 
   window.handleGoogleProfileSuccess = async function (profile) {
     if (!profile || !profile.email) return;
+    window._isUserExplicitSignOut = false;
+    try { localStorage.removeItem('routemate_signed_out'); } catch (e) {}
+    try {
+      const plugin = window.Capacitor?.Plugins?.RoutemateAuth;
+      if (plugin?.removeItem) plugin.removeItem({ key: 'routemate_signed_out' }).catch(() => {});
+    } catch (e) {}
     const cleanEmail = String(profile.email).trim().toLowerCase();
     const fullName = profile.name || cleanEmail.split('@')[0];
     const avatar = profile.picture || getInitialsAvatarSvg(fullName, 120);

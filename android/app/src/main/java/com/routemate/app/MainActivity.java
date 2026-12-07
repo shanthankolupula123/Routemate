@@ -38,6 +38,12 @@ public class MainActivity extends BridgeActivity {
         super.onStop();
     }
 
+    @Override
+    public void onDestroy() {
+        flushCookies();
+        super.onDestroy();
+    }
+
     private void configurePersistentWebStorage() {
         try {
             CookieManager cookieManager = CookieManager.getInstance();
