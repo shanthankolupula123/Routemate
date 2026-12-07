@@ -15,9 +15,9 @@ const RAZORPAY_CONFIG = {
 function normalizeRazorpayContact(rawPhone) {
   const digits = String(rawPhone || '').replace(/\D/g, '');
   if (digits.length >= 10) {
-    return '+91' + digits.slice(-10);
+    return digits.slice(-10);
   }
-  return '+919848012345';
+  return '9848012345';
 }
 
 function buildRazorpayCheckoutOptions({
@@ -30,14 +30,15 @@ function buildRazorpayCheckoutOptions({
   ondismiss
 }) {
   const currentUser = (typeof window !== 'undefined' && window.state && window.state.currentUser) || {};
-  const customerName = String(prefillUser.name || currentUser.name || 'Routemate User').trim();
-  const customerEmail = String(prefillUser.email || currentUser.email || 'user@routemate.pro').trim();
+  const customerName = String(prefillUser.name || currentUser.name || 'Routemate User').trim() || 'Routemate User';
+  const rawEmail = String(prefillUser.email || currentUser.email || '').trim();
+  const customerEmail = rawEmail.includes('@') ? rawEmail : 'user@routemate.pro';
   const customerContact = normalizeRazorpayContact(prefillUser.phone || prefillUser.contact || currentUser.phone);
 
   return {
     key: RAZORPAY_CONFIG.keyId,
-    amount: orderData.amount,
-    currency: orderData.currency || RAZORPAY_CONFIG.currency,
+    amount: Number(orderData.amount),
+    currency: orderData.currency || RAZORPAY_CONFIG.currency || 'INR',
     order_id: orderData.order_id,
     name: name || RAZORPAY_CONFIG.brandName,
     description: description || 'Routemate Payment',
@@ -51,18 +52,13 @@ function buildRazorpayCheckoutOptions({
       upi: true,
       card: true,
       netbanking: true,
-      wallet: true,
-      emi: false,
-      paylater: false
-    },
-    upi: {
-      flow: 'intent'
+      wallet: true
     },
     config: {
       display: {
         blocks: {
           upi_block: {
-            name: 'Pay via UPI (GPay / PhonePe / Paytm / UPI ID)',
+            name: 'Pay via UPI (QR / UPI ID / Apps)',
             instruments: [{ method: 'upi' }]
           }
         },
@@ -81,6 +77,43 @@ function buildRazorpayCheckoutOptions({
       ondismiss
     }
   };
+}
+
+function openRazorpayCheckout(options, onFailure, useToast = true) {
+  console.log('💳 [RAZORPAY] Opening Checkout:', {
+    keyPrefix: String(options.key || '').slice(0, 14) + '...',
+    order_id: options.order_id,
+    amount: options.amount,
+    currency: options.currency,
+    prefill: options.prefill,
+    method: options.method,
+    hasDisplayBlocks: Boolean(options.config?.display?.blocks)
+  });
+
+  const rzpInstance = new window.Razorpay(options);
+
+  rzpInstance.on('payment.failed', function (failResponse) {
+    const errObj = failResponse?.error || {};
+    console.error('❌ [RAZORPAY] payment.failed:', {
+      code: errObj.code,
+      description: errObj.description,
+      source: errObj.source,
+      step: errObj.step,
+      reason: errObj.reason,
+      metadata: errObj.metadata
+    });
+    const failMessage = errObj.description || errObj.reason || 'Payment failed. Please retry.';
+    const detail = errObj.code ? `[${errObj.code}] ${failMessage}` : failMessage;
+    if (useToast && typeof showToast === 'function') {
+      showToast(`Payment Failed: ${detail}`, 'danger');
+    } else if (!useToast) {
+      alert(`Payment Failed: ${detail}`);
+    }
+    if (onFailure) onFailure(errObj);
+  });
+
+  rzpInstance.open();
+  return rzpInstance;
 }
 
 const routematePayment = {
@@ -114,6 +147,7 @@ const routematePayment = {
 
   // Initialize config from backend if available
   async initConfig() {
+    if (this._configLoaded) return;
     try {
       let resp = await fetch('/api/config');
       if (!resp.ok) resp = await fetch('/api/razorpay/config');
@@ -121,6 +155,7 @@ const routematePayment = {
         const data = await resp.json();
         if (data && data.key_id) {
           RAZORPAY_CONFIG.keyId = data.key_id;
+          this._configLoaded = true;
         }
       }
     } catch (e) {
@@ -132,6 +167,7 @@ const routematePayment = {
   // DRIVER WALLET RECHARGE VIA RAZORPAY CHECKOUT
   // -------------------------------------------------------------------------
   async initiateWalletRecharge({ amount, user }, onSuccess, onFailure) {
+    await this.initConfig();
     try {
       await this.ensureSdkLoaded();
     } catch (e) {
@@ -269,18 +305,9 @@ const routematePayment = {
         }
       });
 
-      const rzpInstance = new window.Razorpay(options);
-
-      rzpInstance.on('payment.failed', function (failResponse) {
-        console.error('❌ Razorpay Payment Failed:', failResponse.error);
-        const failMessage = (failResponse.error && failResponse.error.description) || 'Payment failed. Please retry.';
-        if (typeof showToast === 'function') showToast(`Payment Failed: ${failMessage}`, 'danger');
-        if (onFailure) onFailure(failResponse.error);
-      });
-
-      rzpInstance.open();
+      openRazorpayCheckout(options, onFailure, true);
     } catch (err) {
-      console.error('Error launching Razorpay wallet recharge:', err);
+      console.error('❌ [RAZORPAY] Error launching wallet recharge:', err);
       if (typeof showToast === 'function') showToast(`Could not open payment checkout: ${err.message}`, 'danger');
       if (onFailure) onFailure(err);
     }
@@ -290,6 +317,7 @@ const routematePayment = {
   // RIDE BOOKING PAYMENT FLOW
   // -------------------------------------------------------------------------
   async initiatePayment(ride, onSuccess, onFailure) {
+    await this.initConfig();
     try {
       await this.ensureSdkLoaded();
     } catch (e) {
@@ -397,19 +425,9 @@ const routematePayment = {
         }
       });
 
-      const rzpInstance = new window.Razorpay(options);
-
-      // Handle payment.failed event
-      rzpInstance.on('payment.failed', function (failResponse) {
-        console.error('❌ Razorpay Payment Failed:', failResponse.error);
-        const failMessage = (failResponse.error && failResponse.error.description) || 'Payment failed. Please retry.';
-        alert(`Payment Failed: ${failMessage}`);
-        if (onFailure) onFailure(failResponse.error);
-      });
-
-      rzpInstance.open();
+      openRazorpayCheckout(options, onFailure, false);
     } catch (err) {
-      console.error('Error launching Razorpay checkout:', err);
+      console.error('❌ [RAZORPAY] Error launching checkout:', err);
       alert(`Could not open payment checkout: ${err.message}`);
       if (onFailure) onFailure(err);
     }
