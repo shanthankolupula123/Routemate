@@ -11952,27 +11952,57 @@
     }
   }
 
+  function getWebNotificationPermissionState() {
+    try {
+      if (typeof window !== 'undefined' && typeof window.Notification !== 'undefined') {
+        return window.Notification.permission || 'default';
+      }
+    } catch (_) {}
+    return 'unsupported';
+  }
+
   function updateProfilePushStatusUI() {
     const statusEl = document.getElementById('profilePushStatusText');
     const btnEl = document.getElementById('btnProfileAllowNotifications');
     const btnTxt = document.getElementById('btnProfileAllowNotificationsText');
     if (!statusEl || !btnEl || !btnTxt) return;
 
-    const isNative = Boolean(typeof window !== 'undefined' && window.Capacitor?.isNativePlatform?.());
-    if (!isNative) {
-      statusEl.textContent = 'Web browser mode — open Android app for push alerts';
-      btnEl.classList.add('hidden');
+    const isNative = Boolean(typeof window !== 'undefined' && window.Capacitor?.isNativePlatform?.() && window.Capacitor?.Plugins?.PushNotifications);
+    btnEl.classList.remove('hidden');
+
+    if (isNative) {
+      const perm = window._nativePushPermissionState || 'prompt';
+      if (perm === 'granted') {
+        statusEl.textContent = window._latestFcmToken ? 'Allowed & registered on this device' : 'Notifications allowed on this device';
+        btnTxt.textContent = 'Manage';
+        btnEl.className = 'px-3 py-1.5 rounded-full bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 text-[11px] font-black transition cursor-pointer flex items-center gap-1 active:scale-95 flex-shrink-0';
+      } else if (perm === 'denied') {
+        statusEl.textContent = 'Notifications blocked — tap Allow to enable in settings';
+        btnTxt.textContent = 'Allow Notifications';
+        btnEl.className = 'px-3 py-1.5 rounded-full bg-blue-600 hover:bg-blue-700 text-white text-[11px] font-black transition cursor-pointer flex items-center gap-1 shadow-sm active:scale-95 flex-shrink-0';
+      } else {
+        statusEl.textContent = 'Enable alerts for ride requests, trips & updates';
+        btnTxt.textContent = 'Allow Notifications';
+        btnEl.className = 'px-3 py-1.5 rounded-full bg-blue-600 hover:bg-blue-700 text-white text-[11px] font-black transition cursor-pointer flex items-center gap-1 shadow-sm active:scale-95 flex-shrink-0';
+      }
       return;
     }
 
-    btnEl.classList.remove('hidden');
-    const perm = window._nativePushPermissionState || 'prompt';
-    if (perm === 'granted') {
-      statusEl.textContent = window._latestFcmToken ? 'Allowed & registered on this device ✅' : 'Allowed on this device ✅';
-      btnTxt.textContent = 'Manage';
+    const webPerm = getWebNotificationPermissionState();
+    if (webPerm === 'granted') {
+      statusEl.textContent = 'Notifications enabled';
+      btnTxt.textContent = 'Enabled';
       btnEl.className = 'px-3 py-1.5 rounded-full bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 text-[11px] font-black transition cursor-pointer flex items-center gap-1 active:scale-95 flex-shrink-0';
+    } else if (webPerm === 'denied') {
+      statusEl.textContent = 'Notifications blocked in browser site settings';
+      btnTxt.textContent = 'Blocked';
+      btnEl.className = 'px-3 py-1.5 rounded-full bg-slate-200 hover:bg-slate-300 text-slate-700 text-[11px] font-black transition cursor-pointer flex items-center gap-1 active:scale-95 flex-shrink-0';
+    } else if (webPerm === 'unsupported') {
+      statusEl.textContent = 'In-app notifications active in your Bell inbox';
+      btnTxt.textContent = 'Open Inbox';
+      btnEl.className = 'px-3 py-1.5 rounded-full bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-200 text-[11px] font-black transition cursor-pointer flex items-center gap-1 active:scale-95 flex-shrink-0';
     } else {
-      statusEl.textContent = 'Notifications are off — tap Allow to enable alerts';
+      statusEl.textContent = 'Enable alerts for ride requests, trips & updates';
       btnTxt.textContent = 'Allow Notifications';
       btnEl.className = 'px-3 py-1.5 rounded-full bg-blue-600 hover:bg-blue-700 text-white text-[11px] font-black transition cursor-pointer flex items-center gap-1 shadow-sm active:scale-95 flex-shrink-0';
     }
@@ -11981,37 +12011,75 @@
 
   window.enablePushNotificationsFromDrawer = async function () {
     try {
+      const isNative = Boolean(typeof window !== 'undefined' && window.Capacitor?.isNativePlatform?.() && window.Capacitor?.Plugins?.PushNotifications);
       const PushNotifications = window.Capacitor?.Plugins?.PushNotifications;
       const RoutemateAuth = window.Capacitor?.Plugins?.RoutemateAuth;
-      if (!PushNotifications) {
-        showToast('Open the Routemate Android app to manage device push notifications.', 'info');
-        return;
-      }
 
-      const currPerm = await PushNotifications.checkPermissions().catch(() => ({ receive: 'prompt' }));
-      if (currPerm?.receive === 'granted') {
-        await PushNotifications.register().catch(() => {});
+      if (isNative && PushNotifications) {
+        const currPerm = await PushNotifications.checkPermissions().catch(() => ({ receive: 'prompt' }));
+        if (currPerm?.receive === 'granted') {
+          window._nativePushPermissionState = 'granted';
+          updateProfilePushStatusUI();
+          await PushNotifications.register().catch(() => {});
+          if (RoutemateAuth && typeof RoutemateAuth.openNotificationSettings === 'function') {
+            await RoutemateAuth.openNotificationSettings().catch(() => {});
+          } else {
+            showToast('Notifications are enabled on this device.', 'success');
+          }
+          return;
+        }
+
+        const reqRes = await PushNotifications.requestPermissions().catch(() => ({ receive: 'denied' }));
+        window._nativePushPermissionState = reqRes?.receive || 'denied';
+        updateProfilePushStatusUI();
+        renderNotifications();
+        if (reqRes?.receive === 'granted') {
+          await PushNotifications.register().catch(() => {});
+          showToast('Notifications enabled!', 'success');
+          return;
+        }
+        // Standard fallback if Android OS blocked repeated runtime dialog after a previous denial
         if (RoutemateAuth && typeof RoutemateAuth.openNotificationSettings === 'function') {
           await RoutemateAuth.openNotificationSettings().catch(() => {});
+        } else {
+          showToast('Notifications denied. Enable them in Android Settings.', 'warning');
         }
         return;
       }
 
-      const reqRes = await PushNotifications.requestPermissions().catch(() => ({ receive: 'denied' }));
-      window._nativePushPermissionState = reqRes?.receive || 'denied';
-      updateProfilePushStatusUI();
-      if (reqRes?.receive === 'granted') {
-        await PushNotifications.register().catch(() => {});
-        showToast('Push notifications enabled!', 'success');
-        renderNotifications();
+      // Standard Web / PWA Notification Permission Flow
+      if (typeof window === 'undefined' || typeof window.Notification === 'undefined') {
+        if (typeof window.openNotificationDrawer === 'function') window.openNotificationDrawer();
         return;
       }
-      // If Android OS suppressed repeated prompt after previous denial, open app notification settings directly
-      if (RoutemateAuth && typeof RoutemateAuth.openNotificationSettings === 'function') {
-        showToast('Opening Android Notification Settings...', 'info');
-        await RoutemateAuth.openNotificationSettings().catch(() => {});
+
+      if (window.Notification.permission === 'granted') {
+        updateProfilePushStatusUI();
+        renderNotifications();
+        showToast('Notifications are enabled.', 'success');
+        return;
       }
-    } catch (_) {}
+
+      if (window.Notification.permission === 'denied') {
+        updateProfilePushStatusUI();
+        renderNotifications();
+        showToast('Notifications are blocked in browser settings. Allow notifications in site settings to turn them on.', 'warning');
+        return;
+      }
+
+      const result = await window.Notification.requestPermission();
+      updateProfilePushStatusUI();
+      renderNotifications();
+      if (result === 'granted') {
+        showToast('Notifications enabled!', 'success');
+      } else if (result === 'denied') {
+        showToast('Notifications permission denied.', 'warning');
+      } else {
+        showToast('Notification permission dismissed.', 'info');
+      }
+    } catch (err) {
+      console.warn('[Notifications] Permission request notice:', err?.message || err);
+    }
   };
 
   window.openNotificationDrawer = function () {
@@ -12073,13 +12141,11 @@
       list = list.filter(n => ['wallet', 'trip', 'ride_request', 'ride_accepted', 'ride_started', 'ride_completed'].includes(n.type));
     }
 
-    const needsNativePushPrompt = Boolean(
-      typeof window !== 'undefined' &&
-      window.Capacitor?.isNativePlatform?.() &&
-      window._nativePushPermissionState &&
-      window._nativePushPermissionState !== 'granted'
-    );
-    const pushBannerHtml = needsNativePushPrompt ? `
+    const isNativePush = Boolean(typeof window !== 'undefined' && window.Capacitor?.isNativePlatform?.() && window.Capacitor?.Plugins?.PushNotifications);
+    const needsPushPrompt = isNativePush
+      ? (window._nativePushPermissionState && window._nativePushPermissionState !== 'granted')
+      : (getWebNotificationPermissionState() === 'default');
+    const pushBannerHtml = needsPushPrompt ? `
       <div class="p-3 rounded-2xl bg-amber-50 border border-amber-200 flex items-center justify-between gap-2 mb-2">
         <div class="min-w-0">
           <p class="text-[11px] font-black text-amber-900">Push Alerts Disabled</p>
