@@ -12673,7 +12673,7 @@
     console.log('✨ [ROUTEMATE] Commuter & Driver Maps Live with Real-time Profile & UPI Synchronization.');
   });
 
-  const LATEST_ANDROID_VERSION_CODE = 7;
+  const MAX_OUTDATED_VERSION_CODE = 3; // 1.0.2 (versionCode 3) and older pre-FCM builds
   const PLAY_STORE_WEB_URL = 'https://play.google.com/store/apps/details?id=com.routemate.app';
 
   function dismissAppUpdateModal() {
@@ -12706,28 +12706,34 @@
 
   async function checkAndShowAppUpdatePrompt() {
     try {
+      const modal = document.getElementById('appUpdateModal');
+      if (!modal) return;
+      modal.classList.add('hidden');
+
       if (!window.Capacitor?.isNativePlatform?.()) return;
       if (typeof window.Capacitor.getPlatform === 'function' && window.Capacitor.getPlatform() !== 'android') return;
       if (sessionStorage.getItem('routemate_update_dismissed') === '1') return;
 
-      const modal = document.getElementById('appUpdateModal');
-      if (!modal) return;
+      const plugins = window.Capacitor?.Plugins;
+      const authPlugin = plugins?.RoutemateAuth;
+      if (!plugins || !authPlugin) return;
 
-      const authPlugin = window.Capacitor?.Plugins?.RoutemateAuth;
       let shouldPrompt = false;
 
-      if (authPlugin && typeof authPlugin.getAppVersion === 'function') {
-        const info = await authPlugin.getAppVersion();
+      if (typeof authPlugin.getAppVersion === 'function') {
+        const info = await authPlugin.getAppVersion().catch(() => null);
         const versionCode = Number(info?.versionCode || 0);
         const versionName = String(info?.versionName || '').trim();
-        if (versionCode > 0 && versionCode < LATEST_ANDROID_VERSION_CODE) {
-          shouldPrompt = true;
-        } else if (versionName === '1.0.2') {
+        if ((versionCode > 0 && versionCode <= MAX_OUTDATED_VERSION_CODE) || versionName === '1.0.2') {
           shouldPrompt = true;
         }
       } else {
-        // Older Play Store builds (including 1.0.2 / versionCode <= 3) lack getAppVersion()
-        shouldPrompt = true;
+        // Older Play Store builds (<= 1.0.2) lack PushNotifications & isFirebaseConfigured.
+        // Newer FCM builds (1.0.3 / 1.0.4 / 1.0.5) have them and must NOT be prompted.
+        const hasModernPush = Boolean(plugins.PushNotifications) || typeof authPlugin.isFirebaseConfigured === 'function';
+        if (!hasModernPush) {
+          shouldPrompt = true;
+        }
       }
 
       if (shouldPrompt) {
