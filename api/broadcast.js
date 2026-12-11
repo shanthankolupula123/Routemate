@@ -177,11 +177,14 @@ module.exports = async (req, res) => {
               }
             } catch (e) {}
 
-            const isDriver = meta.kyc_status === 'approved' || !!meta.vehicle_number || (Array.isArray(meta.vehicles) && meta.vehicles.length > 0);
+            const kStatus = String(meta.kyc_status || prof.kyc_status || '').trim().toLowerCase();
+            const isDriver = kStatus === 'approved' || !!meta.vehicle_number || (Array.isArray(meta.vehicles) && meta.vehicles.length > 0);
+            const hasSubmittedOrApprovedKyc = ['pending', 'submitted', 'under_review', 'approved', 'verified'].includes(kStatus) || prof.is_kyc_verified === true;
 
             // Filter by audience
             if (audience === 'drivers' && !isDriver) return;
-            if (audience === 'commuters' && isDriver && !meta.commute_active) return;
+            if ((audience === 'commuters' || audience === 'riders') && isDriver && !meta.commute_active) return;
+            if (audience === 'incomplete_kyc' && hasSubmittedOrApprovedKyc) return;
 
             const notifItem = {
               id: broadcastRecord.id,

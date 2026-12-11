@@ -121,25 +121,63 @@ async function pushDriverNotification({ userId, email, type, title, message, sta
     }
   } catch (e) {}
 
-  // 2. Best-effort write to public.notifications table (when migrated)
+  // 2. Dispatch via Supabase Edge Function `send-push-notification` (writes notifications + sends FCM push)
+  let edgeDispatched = false;
   try {
-    await fetch(`${SUPABASE_URL}/rest/v1/notifications`, {
-      method: 'POST',
-      headers: {
-        'apikey': SUPABASE_KEY,
-        'Authorization': `Bearer ${SUPABASE_KEY}`,
-        'Content-Type': 'application/json'
-      },
-      body: JSON.stringify({
-        user_id: String(userId || email || ''),
-        recipient_role: 'driver',
-        type: type || 'kyc_decision',
-        title: notifObj.title,
-        message: notifObj.message,
-        data: notifObj
-      })
-    });
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 4500);
+    try {
+      const edgeResp = await fetch(`${SUPABASE_URL}/functions/v1/send-push-notification`, {
+        method: 'POST',
+        headers: {
+          'apikey': SUPABASE_KEY,
+          'Authorization': `Bearer ${SUPABASE_KEY}`,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({
+          user_id: String(userId || ''),
+          user_email: String(email || ''),
+          title: notifObj.title,
+          body: notifObj.message,
+          type: type || 'kyc_decision',
+          action_route: 'drive',
+          recipient_role: 'driver',
+          data: { ...notifObj, action_route: 'drive', actionTab: 'drive', actionLabel: 'Open Driver Tab' }
+        }),
+        signal: controller.signal
+      });
+      const edgeData = await edgeResp.json().catch(() => ({}));
+      if (edgeResp.ok && edgeData?.success && (edgeData.insertedCount || 0) > 0) {
+        edgeDispatched = true;
+      }
+    } finally {
+      clearTimeout(timer);
+    }
   } catch (e) {}
+
+  // 3. Best-effort fallback write to public.notifications table when Edge Function did not insert
+  if (!edgeDispatched) {
+    try {
+      await fetch(`${SUPABASE_URL}/rest/v1/notifications`, {
+        method: 'POST',
+        headers: {
+          'apikey': SUPABASE_KEY,
+          'Authorization': `Bearer ${SUPABASE_KEY}`,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({
+          user_id: String(userId || email || ''),
+          recipient_role: 'driver',
+          type: type || 'kyc_decision',
+          title: notifObj.title,
+          body: notifObj.message,
+          message: notifObj.message,
+          action_route: 'drive',
+          data: notifObj
+        })
+      });
+    } catch (e) {}
+  }
 
   return notifObj;
 }

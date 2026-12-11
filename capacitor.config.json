@@ -14,6 +14,9 @@
     "StatusBar": {
       "style": "DARK",
       "backgroundColor": "#1D4ED8"
+    },
+    "PushNotifications": {
+      "presentationOptions": ["badge", "sound", "alert"]
     }
   }
 }

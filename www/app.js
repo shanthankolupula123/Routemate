@@ -905,9 +905,16 @@
     }
     if (typeof stopDriverActiveTripChatSync === 'function') stopDriverActiveTripChatSync();
 
-    // 2. Stop any active real-time matching or driver polling
+    // 2. Stop any active real-time matching, notifications or driver polling
     if (window.db?.matching?.stopDriverPolling) window.db.matching.stopDriverPolling();
     if (window.db?.matching?.stopRiderPolling) window.db.matching.stopRiderPolling();
+    try {
+      if (window._routemateNotifChannel && typeof window._routemateNotifChannel.unsubscribe === 'function') {
+        window._routemateNotifChannel.unsubscribe();
+      }
+      window._routemateNotifChannel = null;
+      window._routemateNotifUserId = null;
+    } catch (_) {}
 
     // 3. Close all open modals & drawers
     if (typeof closeRideChatModal === 'function') closeRideChatModal();
@@ -11120,14 +11127,14 @@
   // -------------------------------------------------------------------------
   window.selectBroadcastAudience = function (audience) {
     state.admin.activeBroadcastAudience = audience;
-    const audiences = ['all', 'drivers', 'commuters'];
+    const audiences = ['all', 'drivers', 'riders', 'incomplete_kyc'];
     audiences.forEach(a => {
       const btn = document.getElementById(`btnAudience-${a}`);
       if (btn) {
         if (a === audience) {
-          btn.className = 'py-2.5 px-3 rounded-2xl border-2 border-purple-600 bg-purple-50 text-purple-900 text-xs font-black transition text-center cursor-pointer shadow-sm';
+          btn.className = 'py-2.5 px-2.5 rounded-2xl border-2 border-purple-600 bg-purple-50 text-purple-900 text-xs font-black transition text-center cursor-pointer shadow-sm';
         } else {
-          btn.className = 'py-2.5 px-3 rounded-2xl border-2 border-slate-200 bg-slate-50 text-slate-600 text-xs font-bold transition text-center cursor-pointer';
+          btn.className = 'py-2.5 px-2.5 rounded-2xl border-2 border-slate-200 bg-slate-50 text-slate-600 text-xs font-bold transition text-center cursor-pointer';
         }
       }
     });
@@ -11176,7 +11183,7 @@
         audience,
         category,
         actionTab,
-        actionLabel: actionTab === 'drive' ? 'Open Driver Radar' : (actionTab === 'rider' ? 'Book Ride' : 'View Details')
+        actionLabel: actionTab === 'drive' ? 'Open Driver Radar' : (actionTab === 'kyc' ? 'Complete Driver KYC' : ((actionTab === 'book' || actionTab === 'rider') ? 'Book Ride' : 'View Details'))
       });
 
       if (!res || !res.success) {
@@ -11236,7 +11243,11 @@
 
     container.innerHTML = list.map(b => {
       const timeStr = formatRelativeTime(b.sentAt);
-      const audLabel = b.audience === 'drivers' ? '🛵 Drivers Only' : (b.audience === 'commuters' ? '🚗 Commuters Only' : '👥 All Users');
+      const audLabel = b.audience === 'drivers'
+        ? '🛵 Drivers'
+        : ((b.audience === 'riders' || b.audience === 'commuters')
+          ? '🚗 Riders'
+          : (b.audience === 'incomplete_kyc' ? '🪪 Incomplete KYC' : '👥 All Users'));
 
       return `
         <div class="p-3 rounded-2xl border border-slate-200 bg-slate-50 space-y-1.5 text-xs">
@@ -11583,6 +11594,46 @@
     }
 
     // 6b. Background Async Fetch of Database Notifications from Supabase `notifications` table
+    const normalizeDbNotification = (dbn) => {
+      const nType = String(dbn.type || 'info').toLowerCase();
+      const route = dbn.action_route || dbn.data?.action_route || dbn.data?.actionTab || null;
+      const defaultIconMap = {
+        safety: { icon: 'shield-alert', bg: 'bg-amber-100 text-amber-800' },
+        ride_request: { icon: 'navigation', bg: 'bg-blue-100 text-blue-800' },
+        ride_accepted: { icon: 'check-circle-2', bg: 'bg-emerald-100 text-emerald-800' },
+        ride_started: { icon: 'map-pin', bg: 'bg-indigo-100 text-indigo-800' },
+        ride_completed: { icon: 'sparkles', bg: 'bg-emerald-100 text-emerald-800' },
+        ride_cancelled: { icon: 'x-circle', bg: 'bg-rose-100 text-rose-800' },
+        kyc_decision: { icon: 'shield-check', bg: 'bg-emerald-100 text-emerald-800' },
+        vehicle_decision: { icon: 'car', bg: 'bg-blue-100 text-blue-800' },
+        kyc_reminder: { icon: 'file-check', bg: 'bg-amber-100 text-amber-800' },
+        commute_reminder: { icon: 'clock', bg: 'bg-cyan-100 text-cyan-800' },
+        promo: { icon: 'megaphone', bg: 'bg-purple-100 text-purple-800' }
+      };
+      const iconMeta = defaultIconMap[nType] || { icon: 'bell', bg: 'bg-slate-100 text-slate-800' };
+      const labelMap = {
+        drive: 'Open Driver Tab',
+        kyc: 'Complete KYC',
+        book: 'Book Ride',
+        rider: 'Book Ride',
+        activity: 'View Activity',
+        profile: 'Open Profile',
+        wallet: 'View Wallet'
+      };
+      return {
+        id: dbn.id,
+        type: nType,
+        title: dbn.title,
+        message: dbn.body || dbn.message || '',
+        timestamp: dbn.created_at || new Date().toISOString(),
+        icon: dbn.data?.icon || iconMeta.icon,
+        iconBg: dbn.data?.iconBg || iconMeta.bg,
+        action_route: route,
+        action: route ? { label: dbn.data?.actionLabel || labelMap[route] || 'View Details', tab: route } : null,
+        read: Boolean(dbn.is_read) || state.notifications.readIds.has(dbn.id)
+      };
+    };
+
     if (window.db?.notifications?.getNotifications) {
       const isDriver = state.currentUser?.kyc_status === 'approved' || !!state.currentUser?.vehicleNumber;
       window.db.notifications.getNotifications({
@@ -11595,23 +11646,18 @@
             const itemTime = new Date(dbn.created_at || 0).getTime();
             if (clearedAt > 0 && itemTime <= clearedAt) return;
 
-            const notifId = dbn.id;
-            if (!state.notifications.items.some(it => it.id === notifId)) {
-              state.notifications.items.unshift({
-                id: notifId,
-                type: dbn.type || 'info',
-                title: dbn.title,
-                message: dbn.message,
-                timestamp: dbn.created_at,
-                icon: dbn.data?.icon || (dbn.type === 'safety' ? 'shield-alert' : 'bell'),
-                iconBg: dbn.data?.iconBg || (dbn.type === 'safety' ? 'bg-amber-100 text-amber-800' : 'bg-slate-100 text-slate-800'),
-                action: dbn.data?.actionTab ? { label: dbn.data?.actionLabel || 'View Details', tab: dbn.data?.actionTab } : null,
-                read: dbn.is_read || state.notifications.readIds.has(notifId)
-              });
+            const normalized = normalizeDbNotification(dbn);
+            const existingIdx = state.notifications.items.findIndex(it => it.id === normalized.id);
+            if (existingIdx === -1) {
+              state.notifications.items.unshift(normalized);
+              updated = true;
+            } else if (dbn.is_read && !state.notifications.items[existingIdx].read) {
+              state.notifications.items[existingIdx].read = true;
               updated = true;
             }
           });
           if (updated) {
+            state.notifications.items.sort((a, b) => new Date(b.timestamp || 0) - new Date(a.timestamp || 0));
             updateNotificationBadge();
             renderNotifications();
           }
@@ -11619,7 +11665,7 @@
       }).catch(() => {});
     }
 
-    // 7. Subscribe to Supabase Realtime Broadcast Channel for Live Updates
+    // 7. Subscribe to Supabase Realtime (Broadcasts + Direct User `notifications` Table Postgres Changes)
     const client = window.db?.getSupabase?.();
     if (client && !window._routemateBroadcastSubscribed) {
       window._routemateBroadcastSubscribed = true;
@@ -11631,7 +11677,7 @@
           if (p && p.id) {
             const isDriver = state.currentUser?.kyc_status === 'approved' || !!state.currentUser?.vehicleNumber;
             if (p.audience === 'drivers' && !isDriver) return;
-            if (p.audience === 'commuters' && isDriver && state.activeTab === 'drive') return;
+            if ((p.audience === 'commuters' || p.audience === 'riders') && isDriver && state.activeTab === 'drive') return;
 
             pushUserNotification({
               id: p.id,
@@ -11649,8 +11695,192 @@
         console.warn('Realtime broadcast subscribe notice:', rtErr);
       }
     }
+
+    // 7b. Subscribe to Direct User Notifications via Postgres Changes for live Bell Updates
+    const isUUID = (s) => /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(s || ''));
+    if (client && isUUID(userId) && window._routemateNotifUserId !== userId) {
+      try {
+        if (window._routemateNotifChannel && typeof window._routemateNotifChannel.unsubscribe === 'function') {
+          window._routemateNotifChannel.unsubscribe();
+        }
+        window._routemateNotifUserId = userId;
+        window._routemateNotifChannel = client
+          .channel(`user-notifications-${userId}`)
+          .on(
+            'postgres_changes',
+            { event: 'INSERT', schema: 'public', table: 'notifications', filter: `user_id=eq.${userId}` },
+            (payload) => {
+              if (!payload?.new) return;
+              const norm = normalizeDbNotification(payload.new);
+              pushUserNotification(norm);
+            }
+          )
+          .subscribe();
+      } catch (notifSubErr) {
+        console.warn('Realtime user notifications subscribe notice:', notifSubErr);
+      }
+    }
+
+    // 8. Non-destructive Native Android FCM Registration & Tap Routing (runs cleanly after login)
+    if (typeof initPushNotificationsForUser === 'function') {
+      initPushNotificationsForUser(user).catch(() => {});
+    }
   }
   window.initNotificationSystem = initNotificationSystem;
+
+  window.navigateToPushActionRoute = function (route, notifData = null) {
+    const raw = String(route || '').trim().toLowerCase();
+    if (!raw) return;
+    const mapped = raw === 'rider' ? 'book' : (raw === 'kyc' || raw === 'wallet' ? 'drive' : raw);
+    const allowedTabs = ['book', 'drive', 'activity', 'profile', 'admin'];
+    if (allowedTabs.includes(mapped) && typeof window.navigateToTab === 'function') {
+      window.navigateToTab(mapped);
+      if (raw === 'kyc') {
+        setTimeout(() => {
+          const el = document.getElementById('driverKycGateContainer') || document.getElementById('driverScreen');
+          if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        }, 250);
+      } else if (raw === 'wallet') {
+        setTimeout(() => {
+          const el = document.getElementById('driverWalletCard');
+          if (el) el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        }, 250);
+      }
+    }
+  };
+
+  async function initPushNotificationsForUser(user) {
+    try {
+      if (!user || !user.id || !window.Capacitor?.isNativePlatform?.()) return;
+      const PushNotifications = window.Capacitor?.Plugins?.PushNotifications;
+      const RoutemateAuth = window.Capacitor?.Plugins?.RoutemateAuth;
+      if (!PushNotifications) return;
+
+      // Guard: skip FCM registration gracefully if google-services.json has not been bundled into this build yet
+      if (RoutemateAuth && typeof RoutemateAuth.isFirebaseConfigured === 'function') {
+        const cfgRes = await RoutemateAuth.isFirebaseConfigured().catch(() => ({ configured: true }));
+        if (cfgRes && cfgRes.configured === false) {
+          console.info('[PushNotifications] Firebase google-services.json not active in this build; skipping FCM register safely.');
+          return;
+        }
+      }
+
+      const handlePendingTapRoute = (routeObj) => {
+        if (!routeObj) return;
+        const route = routeObj.action_route || routeObj.actionTab || '';
+        const notifId = routeObj.notification_id || '';
+        if (notifId && window.db?.notifications?.markAsRead && state.currentUser?.id) {
+          window.db.notifications.markAsRead(notifId, state.currentUser.id).catch(() => {});
+        }
+        if (route) {
+          setTimeout(() => window.navigateToPushActionRoute(route, routeObj), 250);
+        }
+      };
+
+      if (!window._routematePushListenersBound) {
+        window._routematePushListenersBound = true;
+
+        PushNotifications.addListener('registration', (token) => {
+          if (token?.value && state.currentUser?.id && window.db?.notifications?.upsertPushToken) {
+            window.db.notifications.upsertPushToken({
+              userId: state.currentUser.id,
+              fcmToken: token.value,
+              platform: 'android'
+            }).catch(() => {});
+          }
+        });
+
+        PushNotifications.addListener('registrationError', (err) => {
+          console.warn('[PushNotifications] FCM registration notice:', err?.error || err);
+        });
+
+        PushNotifications.addListener('pushNotificationReceived', (notification) => {
+          try {
+            const data = notification?.data || {};
+            const nId = data.notification_id || ('fcm_' + Date.now());
+            const route = data.action_route || data.actionTab || null;
+            pushUserNotification({
+              id: nId,
+              type: data.type || 'info',
+              title: notification?.title || data.title || 'Routemate Update',
+              message: notification?.body || data.body || '',
+              timestamp: new Date().toISOString(),
+              action_route: route,
+              action: route ? { label: 'Open', tab: route } : null
+            });
+            showToast(`🔔 ${notification?.title || 'Routemate Alert'}`, 'info');
+            if (data.type === 'ride_request' && state.driverOnline && typeof checkActiveDriverRadarNow === 'function') {
+              checkActiveDriverRadarNow().catch(() => {});
+            }
+          } catch (_) {}
+        });
+
+        PushNotifications.addListener('pushNotificationActionPerformed', (action) => {
+          const data = action?.notification?.data || {};
+          handlePendingTapRoute(data);
+        });
+
+        if (RoutemateAuth && typeof RoutemateAuth.addListener === 'function') {
+          RoutemateAuth.addListener('pushRouteIntent', (routeObj) => {
+            handlePendingTapRoute(routeObj);
+          });
+        }
+
+        // Refresh FCM token on app resume cleanly
+        document.addEventListener('visibilitychange', () => {
+          if (document.visibilityState === 'visible' && state.currentUser?.id && !window._isUserExplicitSignOut) {
+            PushNotifications.checkPermissions().then((perm) => {
+              if (perm?.receive === 'granted') {
+                PushNotifications.register().catch(() => {});
+              }
+            }).catch(() => {});
+          }
+        });
+      }
+
+      // Create high-priority notification channels on Android 8+
+      if (typeof PushNotifications.createChannel === 'function') {
+        await PushNotifications.createChannel({
+          id: 'routemate_high_priority',
+          name: 'Routemate Notifications',
+          description: 'Ride updates, KYC alerts, and commute reminders',
+          importance: 5,
+          visibility: 1,
+          vibration: true
+        }).catch(() => {});
+        await PushNotifications.createChannel({
+          id: 'routemate_ride_alerts',
+          name: 'Incoming Ride Requests',
+          description: 'Real-time incoming commuter ride alerts for online drivers',
+          importance: 5,
+          visibility: 1,
+          vibration: true
+        }).catch(() => {});
+      }
+
+      // Request Android 13+ POST_NOTIFICATIONS permission cleanly AFTER login
+      const permStatus = await PushNotifications.checkPermissions().catch(() => ({ receive: 'prompt' }));
+      let receivePerm = permStatus?.receive;
+      if (receivePerm !== 'granted') {
+        const reqRes = await PushNotifications.requestPermissions().catch(() => ({ receive: 'denied' }));
+        receivePerm = reqRes?.receive;
+      }
+
+      if (receivePerm === 'granted') {
+        await PushNotifications.register().catch((e) => {
+          console.warn('[PushNotifications] register skipped:', e?.message || e);
+        });
+      }
+
+      // Handle cold-start notification tap extras if app was launched from a push notification
+      if (RoutemateAuth && typeof RoutemateAuth.consumePendingPushRoute === 'function') {
+        const pendingRes = await RoutemateAuth.consumePendingPushRoute().catch(() => null);
+        if (pendingRes?.route) handlePendingTapRoute(pendingRes.route);
+      }
+    } catch (pushInitErr) {
+      console.warn('[PushNotifications] Safe init notice:', pushInitErr?.message || pushInitErr);
+    }
+  }
 
   function updateNotificationBadge() {
     const unreadCount = state.notifications.items.filter(n => !n.read).length;
@@ -11719,11 +11949,11 @@
     const filter = state.notifications.filter;
 
     if (filter === 'safety') {
-      list = list.filter(n => n.type === 'safety');
+      list = list.filter(n => ['safety', 'ride_cancelled'].includes(n.type));
     } else if (filter === 'account') {
-      list = list.filter(n => n.type === 'account');
+      list = list.filter(n => ['account', 'kyc_reminder', 'kyc_decision', 'vehicle_decision'].includes(n.type));
     } else if (filter === 'wallet') {
-      list = list.filter(n => n.type === 'wallet' || n.type === 'trip');
+      list = list.filter(n => ['wallet', 'trip', 'ride_request', 'ride_accepted', 'ride_started', 'ride_completed'].includes(n.type));
     }
 
     if (list.length === 0) {
@@ -11815,13 +12045,18 @@
     closeNotificationDetailModal();
     closeNotificationDrawer();
 
-    if (!notif || !notif.action) return;
+    if (!notif) return;
+    const actionRoute = notif.action?.tab || notif.action_route;
 
-    if (notif.action.tab) {
-      navigateToTab(notif.action.tab);
-    } else if (notif.action.email) {
+    if (actionRoute) {
+      if (typeof window.navigateToPushActionRoute === 'function') {
+        window.navigateToPushActionRoute(actionRoute, notif);
+      } else {
+        navigateToTab(actionRoute === 'rider' ? 'book' : actionRoute);
+      }
+    } else if (notif.action?.email) {
       window.location.href = `mailto:${notif.action.email}?subject=Routemate Support Inquiry`;
-    } else if (notif.action.type === 'dismiss_warning') {
+    } else if (notif.action?.type === 'dismiss_warning') {
       dismissDriverWarningAlert();
     }
   };
@@ -11834,6 +12069,9 @@
       saveStoredReadNotifIds(state.currentUser?.id, state.notifications.readIds);
       updateNotificationBadge();
       renderNotifications();
+      if (window.db?.notifications?.markAsRead && state.currentUser?.id) {
+        window.db.notifications.markAsRead(notifId, state.currentUser.id).catch(() => {});
+      }
     }
   };
 
@@ -11845,6 +12083,9 @@
     saveStoredReadNotifIds(state.currentUser?.id, state.notifications.readIds);
     updateNotificationBadge();
     renderNotifications();
+    if (window.db?.notifications?.markAllAsRead && state.currentUser?.id) {
+      window.db.notifications.markAllAsRead(state.currentUser.id).catch(() => {});
+    }
     showToast('All notifications marked as read ✓', 'info');
   };
 

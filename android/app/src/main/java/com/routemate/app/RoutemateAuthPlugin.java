@@ -35,6 +35,7 @@ import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.CapacitorPlugin;
+import com.google.firebase.FirebaseApp;
 import com.google.android.libraries.identity.googleid.GetGoogleIdOption;
 import com.google.android.libraries.identity.googleid.GetSignInWithGoogleOption;
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential;
@@ -47,6 +48,7 @@ public class RoutemateAuthPlugin extends Plugin {
     private static final String PREFS_NAME = "routemate_persistent_auth";
     private static RoutemateAuthPlugin activeInstance;
     private static volatile String pendingCallbackUrl;
+    private static volatile JSObject pendingPushRoute;
 
     @Override
     public void load() {
@@ -62,6 +64,39 @@ public class RoutemateAuthPlugin extends Plugin {
             data.put("url", url);
             activeInstance.notifyListeners("authCallback", data, true);
         }
+    }
+
+    public static void emitPushRoute(String actionRoute, String rideId, String notifId, String type) {
+        JSObject data = new JSObject();
+        if (actionRoute != null) data.put("action_route", actionRoute);
+        if (rideId != null) data.put("ride_id", rideId);
+        if (notifId != null) data.put("notification_id", notifId);
+        if (type != null) data.put("type", type);
+        pendingPushRoute = data;
+        if (activeInstance != null) {
+            activeInstance.notifyListeners("pushRouteIntent", data, true);
+        }
+    }
+
+    @PluginMethod
+    public void consumePendingPushRoute(PluginCall call) {
+        JSObject route = pendingPushRoute;
+        pendingPushRoute = null;
+        JSObject ret = new JSObject();
+        ret.put("route", route);
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void isFirebaseConfigured(PluginCall call) {
+        boolean configured = false;
+        try {
+            configured = !FirebaseApp.getApps(getContext()).isEmpty();
+        } catch (Exception ignored) {
+        }
+        JSObject ret = new JSObject();
+        ret.put("configured", configured);
+        call.resolve(ret);
     }
 
     @PluginMethod

@@ -1,7 +1,10 @@
 package com.routemate.app;
 
 import android.Manifest;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
 import android.content.ActivityNotFoundException;
+import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.net.Uri;
@@ -36,8 +39,9 @@ public class MainActivity extends BridgeActivity {
         super.onCreate(savedInstanceState);
         configurePersistentWebStorage();
         configureUpiWebViewClient();
-        requestNotificationPermissionIfNeeded();
+        ensureNotificationChannels();
         handleAuthIntent(getIntent());
+        handlePushIntent(getIntent());
     }
 
     @Override
@@ -45,6 +49,7 @@ public class MainActivity extends BridgeActivity {
         super.onNewIntent(intent);
         setIntent(intent);
         handleAuthIntent(intent);
+        handlePushIntent(intent);
     }
 
     @Override
@@ -159,12 +164,46 @@ public class MainActivity extends BridgeActivity {
         return false;
     }
 
-    private void requestNotificationPermissionIfNeeded() {
+    private void ensureNotificationChannels() {
         try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
-                    ActivityCompat.requestPermissions(this, new String[]{Manifest.permission.POST_NOTIFICATIONS}, 2104);
-                }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+                if (nm == null) return;
+
+                NotificationChannel generalChannel = new NotificationChannel(
+                        "routemate_high_priority",
+                        "Routemate Notifications",
+                        NotificationManager.IMPORTANCE_HIGH
+                );
+                generalChannel.setDescription("Ride updates, KYC alerts, and commute reminders");
+                generalChannel.enableVibration(true);
+                nm.createNotificationChannel(generalChannel);
+
+                NotificationChannel rideChannel = new NotificationChannel(
+                        "routemate_ride_alerts",
+                        "Incoming Ride Requests",
+                        NotificationManager.IMPORTANCE_HIGH
+                );
+                rideChannel.setDescription("Real-time incoming commuter ride alerts for online drivers");
+                rideChannel.enableVibration(true);
+                rideChannel.setVibrationPattern(new long[]{0, 300, 120, 300});
+                nm.createNotificationChannel(rideChannel);
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void handlePushIntent(Intent intent) {
+        if (intent == null) return;
+        try {
+            Bundle extras = intent.getExtras();
+            if (extras == null) return;
+            String actionRoute = extras.getString("action_route");
+            String rideId = extras.getString("ride_id");
+            String notifId = extras.getString("notification_id");
+            String type = extras.getString("type");
+            if ((actionRoute != null && !actionRoute.isEmpty()) || extras.containsKey("google.message_id")) {
+                RoutemateAuthPlugin.emitPushRoute(actionRoute, rideId, notifId, type);
             }
         } catch (Exception ignored) {
         }

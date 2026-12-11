@@ -850,6 +850,26 @@
       if (typeof window !== 'undefined') {
         window._isUserExplicitSignOut = true;
       }
+      // Best-effort non-blocking cleanup of current device FCM token before local sign-out
+      try {
+        const client = getSupabase();
+        const latestTok = (typeof window !== 'undefined' && window._latestFcmToken) ? window._latestFcmToken : null;
+        if (latestTok && client?.auth?.getSession) {
+          const { data: sessData } = await Promise.race([
+            client.auth.getSession(),
+            new Promise(res => setTimeout(() => res({ data: null }), 400))
+          ]);
+          const uid = sessData?.session?.user?.id;
+          if (uid) {
+            await Promise.race([
+              client.from('user_push_tokens').delete().eq('user_id', uid).eq('fcm_token', latestTok),
+              new Promise(res => setTimeout(res, 500))
+            ]).catch(() => {});
+          }
+          if (typeof window !== 'undefined') window._latestFcmToken = null;
+        }
+      } catch (_) {}
+
       // Clear local, native SharedPreferences, and session storages IMMEDIATELY before network requests
       // so closing the app quickly after sign-out can never preserve or re-mirror old auth tokens.
       const fallbackKeys = [
@@ -2342,6 +2362,30 @@
         }
       }
 
+      // Non-blocking FCM Push Notification to matching approved drivers
+      try {
+        notifications.invokePushNotification({
+          event_type: 'new_ride_request',
+          rider_id: notesPayload.riderId,
+          rider_email: notesPayload.riderEmail,
+          vehicle_type: vehicleType,
+          title: `New ${vehTypeStr.toUpperCase()} Ride Request • ₹${fare}`,
+          body: `${notesPayload.riderName}: ${reqData.pickup} → ${reqData.drop} (${dist} km)`,
+          type: 'ride_request',
+          action_route: 'drive',
+          data: {
+            ride_id: requestId,
+            pickup: reqData.pickup,
+            drop: reqData.drop,
+            fare: String(fare),
+            distance: String(dist),
+            vehicle_type: vehTypeStr,
+            rider_id: notesPayload.riderId,
+            rider_email: notesPayload.riderEmail
+          }
+        });
+      } catch (_) {}
+
       return {
         success: resp.ok || Boolean(resp.data?.[0]?.id),
         request: activeRide,
@@ -3109,6 +3153,25 @@
         } catch (e) {}
       }
 
+      // Non-blocking FCM + Bell Push Notification to Rider
+      try {
+        notifications.invokePushNotification({
+          user_id: existingNotes.riderId || existingRow?.driver_id || '',
+          user_email: existingNotes.riderEmail || '',
+          title: 'Ride Accepted! Driver On The Way',
+          body: `${driverPayload.name} (${driverPayload.vehicleNumber}) accepted your ride from ${existingNotes.pickup || existingRow?.pickup || 'Pickup'} to ${existingNotes.drop || existingRow?.drop_location || 'Drop'}.`,
+          type: 'ride_accepted',
+          action_route: 'book',
+          recipient_role: 'commuter',
+          data: {
+            ride_id: requestId,
+            driver_id: driverPayload.id,
+            driver_name: driverPayload.name,
+            vehicle_number: driverPayload.vehicleNumber
+          }
+        });
+      } catch (_) {}
+
       return {
         success: true,
         ride: {
@@ -3147,11 +3210,18 @@
         } catch (e) {}
       }
 
-      // 2. Mark as expired/cancelled in Supabase rides table
+      // 2. Mark as expired/cancelled in Supabase rides table & inspect rider info safely
+      let expiredNotes = {};
       try {
         const filter = isUUID(requestId)
           ? `or=(id.eq.${encodeURIComponent(requestId)},vehicle_number.eq.${encodeURIComponent(requestId)})`
           : `vehicle_number=eq.${encodeURIComponent(requestId)}`;
+
+        const existingRes = await supabaseRest(`rides?${filter}&select=notes&limit=1`);
+        const rawNotes = existingRes?.data?.[0]?.notes;
+        if (rawNotes) {
+          expiredNotes = typeof rawNotes === 'string' ? JSON.parse(rawNotes || '{}') : rawNotes;
+        }
 
         await supabaseRest(`rides?${filter}`, {
           method: 'PATCH',
@@ -3161,6 +3231,21 @@
           }
         });
       } catch (e) {}
+
+      try {
+        if (expiredNotes.riderId || expiredNotes.riderEmail) {
+          notifications.invokePushNotification({
+            user_id: expiredNotes.riderId || '',
+            user_email: expiredNotes.riderEmail || '',
+            title: 'No Drivers Available Right Now',
+            body: `Your ride request (${expiredNotes.pickup || 'Pickup'} → ${expiredNotes.drop || 'Drop'}) timed out. Tap to retry.`,
+            type: 'ride_cancelled',
+            action_route: 'book',
+            recipient_role: 'commuter',
+            data: { ride_id: requestId, reason: 'expired' }
+          });
+        }
+      } catch (_) {}
 
       // 3. API Gateway sync
       const apiBase = (typeof window !== 'undefined' && window.location && window.location.origin)
@@ -3181,6 +3266,16 @@
       console.log('🚫 [ROUTEMATE RIDER] Cancelling request:', requestId);
       this.stopRiderPolling();
 
+      // Safe read of ride metadata so any assigned driver can be notified non-blockingly
+      let cancelNotes = {};
+      try {
+        const existingRes = await supabaseRest(`rides?vehicle_number=eq.${encodeURIComponent(requestId)}&select=id,notes,pickup,drop_location&limit=1`);
+        const row = existingRes.ok && Array.isArray(existingRes.data) ? existingRes.data[0] : null;
+        if (row?.notes) {
+          cancelNotes = typeof row.notes === 'string' ? JSON.parse(row.notes || '{}') : row.notes;
+        }
+      } catch (_) {}
+
       const client = getSupabase();
       if (client) {
         try {
@@ -3193,13 +3288,32 @@
         } catch (e) {}
       }
 
-      return await supabaseRest(`rides?vehicle_number=eq.${encodeURIComponent(requestId)}`, {
+      const patchRes = await supabaseRest(`rides?vehicle_number=eq.${encodeURIComponent(requestId)}`, {
         method: 'PATCH',
         body: {
           status: 'cancelled',
           notes: JSON.stringify({ isRequest: true, status: 'cancelled', chatMessages: [], cancelledAt: new Date().toISOString() })
         }
       });
+
+      try {
+        const assignedDriverId = cancelNotes.driverId || cancelNotes.driver?.id || '';
+        const assignedDriverEmail = cancelNotes.driverEmail || cancelNotes.driver?.email || '';
+        if (assignedDriverId || assignedDriverEmail) {
+          notifications.invokePushNotification({
+            user_id: assignedDriverId,
+            user_email: assignedDriverEmail,
+            title: 'Ride Request Cancelled',
+            body: `The commuter cancelled the ride (${cancelNotes.pickup || 'Pickup'} → ${cancelNotes.drop || 'Drop'}).`,
+            type: 'ride_cancelled',
+            action_route: 'drive',
+            recipient_role: 'driver',
+            data: { ride_id: requestId }
+          });
+        }
+      } catch (_) {}
+
+      return patchRes;
     },
 
     /**
@@ -3323,10 +3437,27 @@
         } catch (e) {}
       }
 
-      return await supabaseRest(`rides?vehicle_number=eq.${encodeURIComponent(requestId)}`, {
+      const patchResp = await supabaseRest(`rides?vehicle_number=eq.${encodeURIComponent(requestId)}`, {
         method: 'PATCH',
         body: { status: 'in_progress', notes: JSON.stringify(mergedNotes) }
       });
+
+      try {
+        if (existingNotes.riderId || existingNotes.riderEmail) {
+          notifications.invokePushNotification({
+            user_id: existingNotes.riderId || '',
+            user_email: existingNotes.riderEmail || '',
+            title: 'Ride Started — Have a Safe Trip!',
+            body: `Your trip from ${existingNotes.pickup || 'Pickup'} to ${existingNotes.drop || 'Drop'} has started.`,
+            type: 'ride_started',
+            action_route: 'book',
+            recipient_role: 'commuter',
+            data: { ride_id: requestId }
+          });
+        }
+      } catch (_) {}
+
+      return patchResp;
     },
 
     async notifyDriverPayment(requestId, paymentInfo = {}) {
@@ -3467,6 +3598,22 @@
         } catch (e) {}
       }
 
+      // Non-blocking FCM Push Notification to Rider on Ride Completion
+      try {
+        if (mergedNotes.riderId || mergedNotes.riderEmail) {
+          notifications.invokePushNotification({
+            user_id: mergedNotes.riderId || '',
+            user_email: mergedNotes.riderEmail || '',
+            title: `Ride Completed • ₹${mergedNotes.fare}`,
+            body: `Thanks for riding on Routemate (${mergedNotes.pickup} → ${mergedNotes.drop}). Tap to view trip summary & rate your driver.`,
+            type: 'ride_completed',
+            action_route: 'activity',
+            recipient_role: 'commuter',
+            data: { ride_id: requestId, fare: String(mergedNotes.fare) }
+          });
+        }
+      } catch (_) {}
+
       // Automatically insert dual-user permanent activity records in Supabase profiles
       const driverActivityRecord = {
         id: requestId,
@@ -3582,12 +3729,17 @@
         ? window.location.origin
         : 'https://www.routemate.pro';
 
-      const resp = await fetch(`${apiBase}/api/broadcast`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload)
-      });
-      const data = await resp.json().catch(() => ({}));
+      let data = {};
+      try {
+        const resp = await fetch(`${apiBase}/api/broadcast`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload)
+        });
+        data = await resp.json().catch(() => ({}));
+      } catch (bcApiErr) {
+        console.warn('[Broadcast API notice]:', bcApiErr.message);
+      }
 
       // Broadcast over Supabase Realtime channel for live active users
       if (data?.success && data?.broadcast) {
@@ -3605,6 +3757,49 @@
           console.warn('[Broadcast Realtime Notice]:', rtErr.message);
         }
       }
+
+      // Also dispatch via Supabase Edge Function `send-push-notification` for FCM Push + notification_campaigns log
+      try {
+        const pushRes = await notifications.invokePushNotification({
+          audience: payload.audience || 'all',
+          admin_email: payload.adminEmail || payload.admin_email || 'shanthankolupula123@gmail.com',
+          title: payload.title,
+          body: payload.message || payload.body,
+          type: payload.category || 'promo',
+          action_route: payload.actionTab || payload.action_route || null,
+          data: {
+            broadcastId: data?.broadcast?.id || ('camp_' + Date.now()),
+            actionTab: payload.actionTab || null,
+            actionLabel: payload.actionLabel || 'View Details',
+            audience: payload.audience || 'all',
+            icon: data?.broadcast?.icon || 'megaphone',
+            iconBg: data?.broadcast?.iconBg || 'bg-purple-100 text-purple-800'
+          }
+        });
+        if (pushRes?.success && (!data || !data.success)) {
+          return {
+            success: true,
+            deliveredCount: pushRes.pushedCount || pushRes.insertedCount || pushRes.targetUsers || 1,
+            pushResult: pushRes,
+            broadcast: data?.broadcast || {
+              id: 'camp_' + Date.now(),
+              title: payload.title,
+              message: payload.message,
+              audience: payload.audience || 'all',
+              category: payload.category || 'promo',
+              actionTab: payload.actionTab || null,
+              sentAt: new Date().toISOString(),
+              deliveredCount: pushRes.pushedCount || pushRes.insertedCount || pushRes.targetUsers || 1
+            }
+          };
+        }
+        if (data && pushRes?.success) {
+          data.pushResult = pushRes;
+          if ((pushRes.insertedCount || 0) > (data.deliveredCount || 0)) {
+            data.deliveredCount = pushRes.insertedCount;
+          }
+        }
+      } catch (_) {}
 
       return data;
     },
@@ -3673,9 +3868,88 @@
   };
 
   // -------------------------------------------------------------------------
-  // NOTIFICATIONS SERVICE (DATABASE-BACKED NOTIFICATIONS & CLEAR ACTIONS)
+  // NOTIFICATIONS SERVICE (DATABASE-BACKED NOTIFICATIONS, FCM TOKENS & EDGE PUSH)
   // -------------------------------------------------------------------------
   const notifications = {
+    async invokePushNotification(payload) {
+      if (!payload || !payload.title || !(payload.body || payload.message)) {
+        return { success: false, skipped: true };
+      }
+      try {
+        const client = getSupabase();
+        let bearerToken = SUPABASE_CONFIG.publishableKey;
+        try {
+          if (client?.auth?.getSession) {
+            const { data } = await client.auth.getSession();
+            if (data?.session?.access_token) bearerToken = data.session.access_token;
+          }
+        } catch (_) {}
+
+        const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+        const timer = controller ? setTimeout(() => controller.abort(), 5500) : null;
+        try {
+          const resp = await fetch(`${SUPABASE_CONFIG.url}/functions/v1/send-push-notification`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'apikey': SUPABASE_CONFIG.publishableKey,
+              'Authorization': `Bearer ${bearerToken}`
+            },
+            body: JSON.stringify(payload),
+            signal: controller ? controller.signal : undefined
+          });
+          const data = await resp.json().catch(() => ({}));
+          return data;
+        } finally {
+          if (timer) clearTimeout(timer);
+        }
+      } catch (err) {
+        console.warn('[Push Edge Notice]:', err?.message || err);
+        return { success: false, error: err?.message || 'Push request skipped' };
+      }
+    },
+
+    async upsertPushToken({ userId, fcmToken, platform = 'android' } = {}) {
+      const cleanToken = String(fcmToken || '').trim();
+      const isUUID = (str) => /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(str || ''));
+      if (!cleanToken) return { success: false, skipped: true };
+
+      try {
+        const client = getSupabase();
+        let targetUserId = isUUID(userId) ? String(userId).trim() : '';
+        if (!targetUserId && client?.auth?.getSession) {
+          const { data } = await client.auth.getSession();
+          if (data?.session?.user?.id && isUUID(data.session.user.id)) {
+            targetUserId = data.session.user.id;
+          }
+        }
+        if (!targetUserId) {
+          return { success: false, skipped: true, reason: 'No authenticated UUID user' };
+        }
+        if (typeof window !== 'undefined') window._latestFcmToken = cleanToken;
+
+        if (client) {
+          const { error } = await client
+            .from('user_push_tokens')
+            .upsert(
+              {
+                user_id: targetUserId,
+                fcm_token: cleanToken,
+                platform: String(platform || 'android'),
+                updated_at: new Date().toISOString()
+              },
+              { onConflict: 'user_id,fcm_token' }
+            );
+          if (!error) return { success: true };
+          console.warn('[FCM Token Upsert Notice]:', error.message);
+          return { success: false, error: error.message };
+        }
+      } catch (err) {
+        console.warn('[FCM Token Upsert Warning]:', err?.message || err);
+      }
+      return { success: false };
+    },
+
     async getNotifications(options = {}) {
       const userId = options.userId || '';
       const userRole = (options.userRole || 'commuter').toLowerCase(); // 'driver' or 'commuter'
@@ -3688,31 +3962,70 @@
             .from('notifications')
             .select('*')
             .order('created_at', { ascending: false })
-            .limit(50);
+            .limit(60);
 
           if (!error && Array.isArray(data)) {
             items = data;
           }
         }
       } catch (e) {
-        // Fallback to REST
         try {
-          const res = await supabaseRest('notifications?select=*&order=created_at.desc&limit=50');
-          if (Array.isArray(res)) items = res;
+          const res = await supabaseRest('notifications?select=*&order=created_at.desc&limit=60');
+          if (res?.ok && Array.isArray(res.data)) items = res.data;
+          else if (Array.isArray(res)) items = res;
         } catch (restErr) {}
       }
 
-      // Filter by recipient role and userId
-      return items.filter(n => {
-        if (n.user_id && userId && String(n.user_id) === String(userId)) return true;
-        if (!n.user_id || n.user_id === 'all') {
-          const role = String(n.recipient_role || 'all').toLowerCase();
-          if (role === 'all') return true;
-          if (role === 'drivers' && (userRole === 'driver' || userRole === 'drivers')) return true;
-          if (role === 'commuters' && (userRole === 'commuter' || userRole === 'commuters' || userRole === 'rider')) return true;
+      // Filter by recipient role and userId, normalizing both `body` and legacy `message`
+      return items
+        .map(n => ({
+          ...n,
+          body: n.body || n.message || '',
+          message: n.message || n.body || '',
+          action_route: n.action_route || n.data?.action_route || n.data?.actionTab || null
+        }))
+        .filter(n => {
+          if (n.user_id && userId && String(n.user_id) === String(userId)) return true;
+          if (!n.user_id || n.user_id === 'all') {
+            const role = String(n.recipient_role || 'all').toLowerCase();
+            if (role === 'all') return true;
+            if (role === 'drivers' && (userRole === 'driver' || userRole === 'drivers')) return true;
+            if ((role === 'commuters' || role === 'riders') && (userRole === 'commuter' || userRole === 'commuters' || userRole === 'rider' || userRole === 'riders')) return true;
+          }
+          return false;
+        });
+    },
+
+    async markAsRead(notifId, userId = null) {
+      if (!notifId) return { success: false };
+      const isUUID = (str) => /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(str || ''));
+      if (!isUUID(notifId)) return { success: true };
+
+      try {
+        const client = getSupabase();
+        if (client) {
+          let q = client.from('notifications').update({ is_read: true }).eq('id', notifId);
+          if (userId && isUUID(userId)) q = q.eq('user_id', userId);
+          await q;
         }
-        return false;
-      });
+        return { success: true };
+      } catch (e) {
+        return { success: false };
+      }
+    },
+
+    async markAllAsRead(userId) {
+      const isUUID = (str) => /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(str || ''));
+      if (!userId || !isUUID(userId)) return { success: true };
+      try {
+        const client = getSupabase();
+        if (client) {
+          await client.from('notifications').update({ is_read: true }).eq('user_id', userId).eq('is_read', false);
+        }
+        return { success: true };
+      } catch (e) {
+        return { success: false };
+      }
     },
 
     async clearNotifications(userId) {
@@ -4161,6 +4474,18 @@
             if (client) {
               await client.from('notifications').insert([notifPayload]).catch(() => {});
             }
+            try {
+              notifications.invokePushNotification({
+                user_id: String(b.commuter_id),
+                title: notifPayload.title,
+                body: notifPayload.message,
+                type: 'ride_cancelled',
+                action_route: 'activity',
+                recipient_role: 'commuter',
+                data: { ride_id: rideId },
+                skip_db_insert: true
+              });
+            } catch (_) {}
             // Also save to local notifications
             const localNotifs = JSON.parse(localStorage.getItem('routemate_notifications') || '[]');
             localNotifs.unshift({ id: 'notif_' + Date.now() + '_' + Math.random().toString(36).substring(2, 6), ...notifPayload });
