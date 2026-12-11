@@ -11749,31 +11749,33 @@
     }
   };
 
-  async function initPushNotificationsForUser(user) {
+  async function ensureNativePushReadyAndRegistered(shouldRequestPermission = true) {
     try {
-      if (!user || !user.id || !window.Capacitor?.isNativePlatform?.()) return;
+      if (typeof window === 'undefined' || !window.Capacitor?.isNativePlatform?.()) return null;
       const PushNotifications = window.Capacitor?.Plugins?.PushNotifications;
       const RoutemateAuth = window.Capacitor?.Plugins?.RoutemateAuth;
-      if (!PushNotifications) return;
+      if (!PushNotifications) return null;
 
-      // Guard: skip FCM registration gracefully if google-services.json has not been bundled into this build yet
+      // Guard: skip FCM registration gracefully if google-services.json is not bundled
       if (RoutemateAuth && typeof RoutemateAuth.isFirebaseConfigured === 'function') {
         const cfgRes = await RoutemateAuth.isFirebaseConfigured().catch(() => ({ configured: true }));
         if (cfgRes && cfgRes.configured === false) {
           console.info('[PushNotifications] Firebase google-services.json not active in this build; skipping FCM register safely.');
-          return;
+          return null;
         }
       }
 
       const handlePendingTapRoute = (routeObj) => {
         if (!routeObj) return;
-        const route = routeObj.action_route || routeObj.actionTab || '';
+        const route = routeObj.action_route || routeObj.actionRoute || routeObj.route || routeObj.tab || routeObj.actionTab || '';
         const notifId = routeObj.notification_id || '';
         if (notifId && window.db?.notifications?.markAsRead && state.currentUser?.id) {
           window.db.notifications.markAsRead(notifId, state.currentUser.id).catch(() => {});
         }
         if (route) {
           setTimeout(() => window.navigateToPushActionRoute(route, routeObj), 250);
+        } else if (state.currentUser?.id && typeof window.openNotificationDrawer === 'function') {
+          setTimeout(() => window.openNotificationDrawer(), 250);
         }
       };
 
@@ -11781,7 +11783,9 @@
         window._routematePushListenersBound = true;
 
         PushNotifications.addListener('registration', (token) => {
-          if (token?.value && state.currentUser?.id && window.db?.notifications?.upsertPushToken) {
+          if (!token?.value) return;
+          window._latestFcmToken = token.value;
+          if (state.currentUser?.id && window.db?.notifications?.upsertPushToken) {
             window.db.notifications.upsertPushToken({
               userId: state.currentUser.id,
               fcmToken: token.value,
@@ -11798,7 +11802,7 @@
           try {
             const data = notification?.data || {};
             const nId = data.notification_id || ('fcm_' + Date.now());
-            const route = data.action_route || data.actionTab || null;
+            const route = data.action_route || data.actionRoute || data.route || data.tab || data.actionTab || null;
             pushUserNotification({
               id: nId,
               type: data.type || 'info',
@@ -11828,7 +11832,7 @@
 
         // Refresh FCM token on app resume cleanly
         document.addEventListener('visibilitychange', () => {
-          if (document.visibilityState === 'visible' && state.currentUser?.id && !window._isUserExplicitSignOut) {
+          if (document.visibilityState === 'visible' && !window._isUserExplicitSignOut) {
             PushNotifications.checkPermissions().then((perm) => {
               if (perm?.receive === 'granted') {
                 PushNotifications.register().catch(() => {});
@@ -11858,10 +11862,9 @@
         }).catch(() => {});
       }
 
-      // Request Android 13+ POST_NOTIFICATIONS permission cleanly AFTER login
       const permStatus = await PushNotifications.checkPermissions().catch(() => ({ receive: 'prompt' }));
       let receivePerm = permStatus?.receive;
-      if (receivePerm !== 'granted') {
+      if (receivePerm !== 'granted' && shouldRequestPermission) {
         const reqRes = await PushNotifications.requestPermissions().catch(() => ({ receive: 'denied' }));
         receivePerm = reqRes?.receive;
       }
@@ -11872,10 +11875,32 @@
         });
       }
 
+      return { PushNotifications, RoutemateAuth, handlePendingTapRoute };
+    } catch (err) {
+      console.warn('[PushNotifications] Setup notice:', err?.message || err);
+      return null;
+    }
+  }
+
+  async function initPushNotificationsForUser(user) {
+    try {
+      if (!user || !user.id || !window.Capacitor?.isNativePlatform?.()) return;
+      const ctx = await ensureNativePushReadyAndRegistered(true);
+      if (!ctx) return;
+
+      // Immediately sync any startup-captured FCM token to this signed-in user
+      if (window._latestFcmToken && window.db?.notifications?.upsertPushToken) {
+        window.db.notifications.upsertPushToken({
+          userId: user.id,
+          fcmToken: window._latestFcmToken,
+          platform: 'android'
+        }).catch(() => {});
+      }
+
       // Handle cold-start notification tap extras if app was launched from a push notification
-      if (RoutemateAuth && typeof RoutemateAuth.consumePendingPushRoute === 'function') {
-        const pendingRes = await RoutemateAuth.consumePendingPushRoute().catch(() => null);
-        if (pendingRes?.route) handlePendingTapRoute(pendingRes.route);
+      if (ctx.RoutemateAuth && typeof ctx.RoutemateAuth.consumePendingPushRoute === 'function') {
+        const pendingRes = await ctx.RoutemateAuth.consumePendingPushRoute().catch(() => null);
+        if (pendingRes?.route) ctx.handlePendingTapRoute(pendingRes.route);
       }
     } catch (pushInitErr) {
       console.warn('[PushNotifications] Safe init notice:', pushInitErr?.message || pushInitErr);
@@ -12470,6 +12495,9 @@
     }
 
     initGoogleIdentityServices();
+    if (window.Capacitor?.isNativePlatform?.() && typeof ensureNativePushReadyAndRegistered === 'function') {
+      ensureNativePushReadyAndRegistered(true).catch(() => {});
+    }
     await checkAuthSession();
     loadLocationPreferences();
     calculateDistanceAndFare();

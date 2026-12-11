@@ -2,8 +2,8 @@
 -- Routemate - Scheduled Reminders pg_cron + pg_net Setup
 -- Prerequisites:
 --   1. Enable `pg_cron` and `pg_net` in Supabase Dashboard -> Database -> Extensions
---   2. Deploy `send-scheduled-reminders` Edge Function
---   3. Replace <YOUR_SERVICE_ROLE_OR_ANON_KEY> below before running
+--   2. Deploy `send-scheduled-reminders` Edge Function (--no-verify-jwt)
+--   3. Configured with Routemate project apikey + Authorization header
 -- ==============================================================================
 
 CREATE EXTENSION IF NOT EXISTS pg_cron;
@@ -21,7 +21,8 @@ SELECT cron.schedule(
     url := 'https://hjieeilzfbvubkhmlmdg.supabase.co/functions/v1/send-scheduled-reminders',
     headers := jsonb_build_object(
       'Content-Type', 'application/json',
-      'Authorization', 'Bearer <YOUR_SERVICE_ROLE_OR_ANON_KEY>'
+      'apikey', 'sb_publishable_FD8-opedLq151SNuBbWp9g_bLI5hB_a',
+      'Authorization', 'Bearer sb_publishable_FD8-opedLq151SNuBbWp9g_bLI5hB_a'
     ),
     body := jsonb_build_object('mode', 'kyc_reminder')
   );
@@ -40,7 +41,8 @@ SELECT cron.schedule(
     url := 'https://hjieeilzfbvubkhmlmdg.supabase.co/functions/v1/send-scheduled-reminders',
     headers := jsonb_build_object(
       'Content-Type', 'application/json',
-      'Authorization', 'Bearer <YOUR_SERVICE_ROLE_OR_ANON_KEY>'
+      'apikey', 'sb_publishable_FD8-opedLq151SNuBbWp9g_bLI5hB_a',
+      'Authorization', 'Bearer sb_publishable_FD8-opedLq151SNuBbWp9g_bLI5hB_a'
     ),
     body := jsonb_build_object('mode', 'commute_reminder', 'slot', 'morning')
   );
@@ -59,7 +61,8 @@ SELECT cron.schedule(
     url := 'https://hjieeilzfbvubkhmlmdg.supabase.co/functions/v1/send-scheduled-reminders',
     headers := jsonb_build_object(
       'Content-Type', 'application/json',
-      'Authorization', 'Bearer <YOUR_SERVICE_ROLE_OR_ANON_KEY>'
+      'apikey', 'sb_publishable_FD8-opedLq151SNuBbWp9g_bLI5hB_a',
+      'Authorization', 'Bearer sb_publishable_FD8-opedLq151SNuBbWp9g_bLI5hB_a'
     ),
     body := jsonb_build_object('mode', 'commute_reminder', 'slot', 'evening')
   );

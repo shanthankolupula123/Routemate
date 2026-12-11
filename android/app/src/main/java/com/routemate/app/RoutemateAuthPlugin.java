@@ -91,7 +91,8 @@ public class RoutemateAuthPlugin extends Plugin {
     public void isFirebaseConfigured(PluginCall call) {
         boolean configured = false;
         try {
-            configured = !FirebaseApp.getApps(getContext()).isEmpty();
+            int resId = getContext().getResources().getIdentifier("google_app_id", "string", getContext().getPackageName());
+            configured = (resId != 0) || !FirebaseApp.getApps(getContext()).isEmpty();
         } catch (Exception ignored) {
         }
         JSObject ret = new JSObject();
