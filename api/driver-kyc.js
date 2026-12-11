@@ -1674,6 +1674,8 @@ module.exports = async (req, res) => {
             meta.warning_count = 0;
             meta.warning_alert = null;
             meta.broadcast_notifications = [];
+            meta.driver_notifications = [];
+            meta.notifications_cleared_at = Date.now();
 
             await fetch(`${SUPABASE_URL}/rest/v1/profiles?id=eq.${encodeURIComponent(cleanUserId)}`, {
               method: 'PATCH',

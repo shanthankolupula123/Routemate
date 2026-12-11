@@ -165,12 +165,14 @@ CREATE POLICY "Super admin can read campaigns"
   USING (lower(COALESCE(auth.jwt() ->> 'email', '')) = 'shanthankolupula123@gmail.com');
 
 -- ------------------------------------------------------------------------------
--- 4. ADDITIVE COLUMN ON PROFILES (KYC Reminder 72h Cooldown Tracking)
+-- 4. ADDITIVE COLUMN ON PROFILES (KYC Reminder 72h Cooldown + Clear Timestamps)
 -- ------------------------------------------------------------------------------
 DO $$
 BEGIN
   IF to_regclass('public.profiles') IS NOT NULL THEN
     ALTER TABLE public.profiles ADD COLUMN IF NOT EXISTS last_kyc_reminder_at TIMESTAMPTZ;
+    ALTER TABLE public.profiles ADD COLUMN IF NOT EXISTS notifications_cleared_at BIGINT;
+    ALTER TABLE public.profiles ADD COLUMN IF NOT EXISTS activity_cleared_at BIGINT;
     CREATE INDEX IF NOT EXISTS idx_profiles_last_kyc_reminder
       ON public.profiles (last_kyc_reminder_at);
   END IF;

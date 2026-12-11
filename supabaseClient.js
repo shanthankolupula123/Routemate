@@ -19,6 +19,7 @@
     'routemate_auth_token',
     'routemate_driver_kyc',
     'routemate_driver_upi',
+    'routemate_activity_cleared_at',
     'routemate_signed_out'
   ];
 
@@ -94,6 +95,11 @@
           },
           removeItem: function (key) {
             try {
+              const protectedAuthKey = (key === 'routemate_supabase_auth_token' || key === 'routemate_user');
+              const isExplicitLogout = Boolean(typeof window !== 'undefined' && (window._isUserExplicitSignOut || window.localStorage.getItem('routemate_signed_out') === '1'));
+              if (protectedAuthKey && !isExplicitLogout) {
+                return;
+              }
               window.localStorage.removeItem(key);
               mirrorRemoveNative(key);
             } catch (e) {}
@@ -403,7 +409,7 @@
           console.warn('Native storage sync warning for', key, e);
         }
       }
-      if (restoredSupabaseToken) {
+      if (restoredSupabaseToken && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
         try {
           const parsedTok = JSON.parse(restoredSupabaseToken);
           const sessionObj = parsedTok?.currentSession || parsedTok;
@@ -1007,6 +1013,8 @@
           wallet_transactions: walletTxs,
           welcome_bonus_credited: bonusCredited,
           vehicles: vehiclesList,
+          notifications_cleared_at: Number(extra.notifications_cleared_at || row.notifications_cleared_at || 0),
+          activity_cleared_at: Number(extra.activity_cleared_at || row.activity_cleared_at || 0),
           settings: extra.settings || {},
           _rawMeta: extra
         };
@@ -2362,13 +2370,14 @@
         }
       }
 
-      // Non-blocking FCM Push Notification to matching approved drivers
+      // Non-blocking FCM Push Notification to matching approved drivers + matching scheduled drivers
       try {
         notifications.invokePushNotification({
           event_type: 'new_ride_request',
           rider_id: notesPayload.riderId,
           rider_email: notesPayload.riderEmail,
           vehicle_type: vehicleType,
+          dedup_key: `ride_req_${requestId}`,
           title: `New ${vehTypeStr.toUpperCase()} Ride Request • ₹${fare}`,
           body: `${notesPayload.riderName}: ${reqData.pickup} → ${reqData.drop} (${dist} km)`,
           type: 'ride_request',
@@ -2384,6 +2393,37 @@
             rider_email: notesPayload.riderEmail
           }
         });
+
+        // Also notify any driver with a published scheduled ride matching this route/vehicle (deduplicated)
+        scheduledRides.getScheduledRides({}).then((schedList) => {
+          if (!Array.isArray(schedList)) return;
+          const pNorm = String(reqData.pickup || '').toLowerCase();
+          const dNorm = String(reqData.drop || '').toLowerCase();
+          const seenDrivers = new Set();
+          schedList.forEach((sr) => {
+            if (!sr || !sr.driver_id || String(sr.driver_id) === String(notesPayload.riderId)) return;
+            if (seenDrivers.has(String(sr.driver_id))) return;
+            if (vehTypeStr && sr.vehicle_type && String(sr.vehicle_type).toLowerCase() !== vehTypeStr) return;
+            const srP = String(sr.pickup || '').toLowerCase();
+            const srD = String(sr.drop_location || sr.drop || '').toLowerCase();
+            const pToken = pNorm.split(/[\s,]+/)[0];
+            const dToken = dNorm.split(/[\s,]+/)[0];
+            const routeMatch = (pToken && srP.includes(pToken) && dToken && srD.includes(dToken)) ||
+              (srP.split(/[\s,]+/)[0] && pNorm.includes(srP.split(/[\s,]+/)[0]) && srD.split(/[\s,]+/)[0] && dNorm.includes(srD.split(/[\s,]+/)[0]));
+            if (!routeMatch) return;
+            seenDrivers.add(String(sr.driver_id));
+            notifications.invokePushNotification({
+              user_id: String(sr.driver_id),
+              title: 'Matching Commuter on Your Route!',
+              body: `${notesPayload.riderName} is looking for a ${vehTypeStr} ride: ${reqData.pickup} → ${reqData.drop}.`,
+              type: 'ride_match',
+              action_route: 'drive',
+              recipient_role: 'driver',
+              dedup_key: `match_sched_${sr.id}_req_${requestId}`,
+              data: { ride_id: requestId, scheduled_ride_id: sr.id }
+            });
+          });
+        }).catch(() => {});
       } catch (_) {}
 
       return {
@@ -3686,7 +3726,15 @@
         } catch (e) {}
       }
 
-      // 3. Clear recent_rides from user's Supabase profiles role JSON
+      // 3. Delete scheduled ride bookings for this user if present
+      if (userId) {
+        try {
+          await supabaseRest(`scheduled_ride_bookings?commuter_id=eq.${encodeURIComponent(userId)}`, { method: 'DELETE' });
+        } catch (e) {}
+      }
+
+      // 4. Clear recent_rides & persist permanent activity_cleared_at in user's Supabase profiles
+      const clearedAtMs = Date.now();
       try {
         if (userId && isUUID(userId)) {
           const profResp = await supabaseRest(`profiles?id=eq.${encodeURIComponent(userId)}&select=*&limit=1`);
@@ -3695,15 +3743,32 @@
             let extra = {};
             try { extra = JSON.parse(p.role || '{}'); } catch (e) {}
             extra.recent_rides = [];
+            extra.activity_cleared_at = clearedAtMs;
             await supabaseRest(`profiles?id=eq.${encodeURIComponent(userId)}`, {
               method: 'PATCH',
-              body: { role: JSON.stringify(extra) }
+              body: { role: JSON.stringify(extra), activity_cleared_at: clearedAtMs }
             });
           }
         }
-      } catch (e) {}
+      } catch (e) {
+        try {
+          if (userId && isUUID(userId)) {
+            const profResp2 = await supabaseRest(`profiles?id=eq.${encodeURIComponent(userId)}&select=*&limit=1`);
+            if (profResp2.ok && Array.isArray(profResp2.data) && profResp2.data[0]) {
+              let extra2 = {};
+              try { extra2 = JSON.parse(profResp2.data[0].role || '{}'); } catch (_) {}
+              extra2.recent_rides = [];
+              extra2.activity_cleared_at = clearedAtMs;
+              await supabaseRest(`profiles?id=eq.${encodeURIComponent(userId)}`, {
+                method: 'PATCH',
+                body: { role: JSON.stringify(extra2) }
+              });
+            }
+          }
+        } catch (_) {}
+      }
 
-      return { success: true };
+      return { success: true, clearedAt: clearedAtMs };
     }
   };
 
@@ -4030,6 +4095,8 @@
 
     async clearNotifications(userId) {
       if (!userId) return { success: true };
+      const clearedAtMs = Date.now();
+      const isUUID = (str) => /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(str || ''));
 
       // 1. Delete user-specific notification rows from Supabase `notifications` table
       try {
@@ -4043,7 +4110,28 @@
         console.warn('Notice: delete from public.notifications:', dbErr.message);
       }
 
-      // 2. Call backend endpoint to purge user's warnings & broadcasts from profile role JSON
+      // 2. Persist permanent notifications_cleared_at in profiles so cleared notifications/broadcasts stay gone across reloads & app updates
+      if (isUUID(userId)) {
+        try {
+          const profResp = await supabaseRest(`profiles?id=eq.${encodeURIComponent(userId)}&select=*&limit=1`);
+          if (profResp.ok && Array.isArray(profResp.data) && profResp.data[0]) {
+            let meta = {};
+            try { meta = JSON.parse(profResp.data[0].role || '{}'); } catch (_) {}
+            meta.warnings = [];
+            meta.warning_count = 0;
+            meta.warning_alert = null;
+            meta.broadcast_notifications = [];
+            meta.driver_notifications = [];
+            meta.notifications_cleared_at = clearedAtMs;
+            await supabaseRest(`profiles?id=eq.${encodeURIComponent(userId)}`, {
+              method: 'PATCH',
+              body: { role: JSON.stringify(meta) }
+            });
+          }
+        } catch (_) {}
+      }
+
+      // 3. Call backend endpoint to purge user's warnings & broadcasts from profile role JSON
       const apiBase = (typeof window !== 'undefined' && window.location && window.location.origin)
         ? window.location.origin
         : 'https://www.routemate.pro';
@@ -4058,10 +4146,10 @@
           })
         });
         const data = await resp.json().catch(() => ({}));
-        return { success: true, ...data };
+        return { success: true, clearedAt: clearedAtMs, ...data };
       } catch (apiErr) {
         console.warn('Notice: clear_notifications API call:', apiErr.message);
-        return { success: true };
+        return { success: true, clearedAt: clearedAtMs };
       }
     }
   };
@@ -4197,6 +4285,56 @@
           });
         }
       } catch (e) {}
+
+      // Non-blocking check: notify any waiting searching commuter whose route matches this newly published ride (deduplicated)
+      try {
+        supabaseRest('rides?status=eq.active&vehicle_number=ilike.REQ-%25&order=created_at.desc&limit=25').then((reqRes) => {
+          if (!reqRes?.ok || !Array.isArray(reqRes.data)) return;
+          const nowMs = Date.now();
+          const drvP = String(publishedRide.pickup || '').toLowerCase();
+          const drvD = String(publishedRide.drop_location || '').toLowerCase();
+          const drvPTok = drvP.split(/[\s,]+/)[0];
+          const drvDTok = drvD.split(/[\s,]+/)[0];
+          const drvVeh = String(publishedRide.vehicle_type || '').toLowerCase();
+          const notifiedRiders = new Set();
+
+          reqRes.data.forEach((row) => {
+            let notes = {};
+            try { notes = typeof row.notes === 'string' ? JSON.parse(row.notes || '{}') : (row.notes || {}); } catch (_) {}
+            if (!notes.isRequest || notes.status !== 'searching') return;
+            const ageMs = nowMs - new Date(row.created_at || notes.createdAt || 0).getTime();
+            if (ageMs > 3 * 60 * 60 * 1000) return;
+
+            const rId = String(notes.riderId || '').trim();
+            const rEmail = String(notes.riderEmail || '').trim().toLowerCase();
+            if ((!rId && !rEmail) || (rId && rId === String(publishedRide.driver_id))) return;
+            const riderVeh = String(notes.vehicleType || row.vehicle_type || '').toLowerCase();
+            if (drvVeh && riderVeh && drvVeh !== riderVeh) return;
+
+            const reqP = String(notes.pickup || row.pickup || '').toLowerCase();
+            const reqD = String(notes.drop || row.drop_location || '').toLowerCase();
+            const routeMatch = (drvPTok && reqP.includes(drvPTok) && drvDTok && reqD.includes(drvDTok)) ||
+              (reqP.split(/[\s,]+/)[0] && drvP.includes(reqP.split(/[\s,]+/)[0]) && reqD.split(/[\s,]+/)[0] && drvD.includes(reqD.split(/[\s,]+/)[0]));
+            if (!routeMatch) return;
+
+            const userKey = rId || rEmail;
+            if (notifiedRiders.has(userKey)) return;
+            notifiedRiders.add(userKey);
+
+            notifications.invokePushNotification({
+              user_id: rId,
+              user_email: rEmail,
+              title: 'Matching Driver Found for Your Route!',
+              body: `${publishedRide.driver_name} posted a ${drvVeh || 'ride'} from ${publishedRide.pickup} to ${publishedRide.drop_location} (₹${publishedRide.per_seat_fare}/seat).`,
+              type: 'ride_match',
+              action_route: 'book',
+              recipient_role: 'commuter',
+              dedup_key: `sched_match_${publishedRide.id}_req_${notes.id || row.vehicle_number}`,
+              data: { scheduled_ride_id: publishedRide.id, ride_id: notes.id || row.vehicle_number }
+            });
+          });
+        }).catch(() => {});
+      } catch (_) {}
 
       return { success: true, ride: publishedRide };
     },
@@ -4351,7 +4489,7 @@
         }
       } catch (e) {}
 
-      // Broadcast update
+      // Broadcast update + non-blocking FCM Push Notification to Scheduled Driver
       try {
         const client = getSupabase();
         if (client) {
@@ -4361,6 +4499,27 @@
             event: 'scheduled_ride_booked',
             payload: { rideId, seatsBooked, booking: bookingRecord }
           });
+
+          client
+            .from('scheduled_rides')
+            .select('id, driver_id, pickup, drop_location')
+            .eq('id', rideId)
+            .maybeSingle()
+            .then(({ data: sr }) => {
+              if (sr?.driver_id && String(sr.driver_id) !== String(bookingRecord.commuter_id)) {
+                notifications.invokePushNotification({
+                  user_id: String(sr.driver_id),
+                  title: `New Seat Booking • ₹${bookingRecord.total_fare}`,
+                  body: `${bookingRecord.commuter_name} booked ${bookingRecord.seats_booked} seat(s) for ${sr.pickup} → ${sr.drop_location}.`,
+                  type: 'ride_accepted',
+                  action_route: 'activity',
+                  recipient_role: 'driver',
+                  dedup_key: `sched_book_${rideId}_${bookingRecord.commuter_id}`,
+                  data: { scheduled_ride_id: String(rideId), seats: String(bookingRecord.seats_booked) }
+                });
+              }
+            })
+            .catch(() => {});
         }
       } catch (e) {}
 

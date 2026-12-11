@@ -564,8 +564,8 @@
     const cleanUserPhone = String(user.phone || '').replace(/\D/g, '');
     const hasCompleteProfile = cleanUserPhone.length >= 10 && user.name && user.name !== 'User' && !user.name.includes('@');
 
-    // If Profile is Missing / First-Time User: Intercept them and display mandatory profile completion form
-    if (!hasCompleteProfile) {
+    // If Profile is Missing / First-Time User: Intercept them (never block returning cached user on offline check)
+    if (!hasCompleteProfile && !unlockedEarly) {
       console.log('📋 [PROFILE INTERCEPT] Incomplete profile detected for:', user.email);
       state.pendingCompletionUser = user;
       openProfileCompletionModal(user);
@@ -1380,11 +1380,6 @@
     // Populate user's registered vehicles in profile
     if (typeof renderProfileVehicles === 'function') {
       renderProfileVehicles();
-    }
-
-    // Update Push Notifications status card in Profile
-    if (typeof updateProfilePushStatusUI === 'function') {
-      updateProfilePushStatusUI();
     }
 
     // Populate Driver UPI ID display across profile and drive dashboard
@@ -5967,7 +5962,10 @@
         'ride_completed'
       ]);
 
-      const clearedAtMs = parseInt(localStorage.getItem('routemate_activity_cleared_at') || '0', 10);
+      const clearedAtMs = Math.max(
+        parseInt(localStorage.getItem('routemate_activity_cleared_at') || '0', 10) || 0,
+        Number(user.activity_cleared_at || user.role?.activity_cleared_at || 0) || 0
+      );
 
       // Filter rows belonging to the authenticated user
       const userRides = [];
@@ -6299,14 +6297,24 @@
       `;
     }
 
+    const clearedAtMs = Date.now();
     try {
-      localStorage.setItem('routemate_activity_cleared_at', String(Date.now()));
+      localStorage.setItem('routemate_activity_cleared_at', String(clearedAtMs));
       localStorage.removeItem('routemate_user_rides');
     } catch (e) {}
 
     state.activeRiderRequest = null;
     state.activeDriverTrip = null;
     state.activities = [];
+    if (state.currentUser) {
+      state.currentUser.activity_cleared_at = clearedAtMs;
+      state.currentUser.recent_rides = [];
+      if (window.db?.auth?.persistLocalUser) {
+        window.db.auth.persistLocalUser(state.currentUser);
+      } else {
+        try { localStorage.setItem('routemate_user', JSON.stringify(state.currentUser)); } catch (_) {}
+      }
+    }
 
     // Trigger secure database delete queries in Supabase
     if (user && window.db?.matching?.deleteUserActivities) {
@@ -11369,7 +11377,12 @@
     state.notifications.readIds = readSet;
 
     const clearedAtStr = localStorage.getItem('routemate_notifs_cleared_' + userId);
-    const clearedAt = clearedAtStr ? parseInt(clearedAtStr, 10) : 0;
+    const localClearedAt = clearedAtStr ? (parseInt(clearedAtStr, 10) || 0) : 0;
+    const dbClearedAt = Number(user?.notifications_cleared_at || user?.role?.notifications_cleared_at || 0) || 0;
+    const clearedAt = Math.max(localClearedAt, dbClearedAt);
+    if (clearedAt > localClearedAt) {
+      try { localStorage.setItem('routemate_notifs_cleared_' + userId, String(clearedAt)); } catch (_) {}
+    }
 
     let items = [];
 
@@ -11414,7 +11427,7 @@
         type: 'safety',
         title: '🚫 Driver Account Suspended',
         message: user.suspension_reason || 'Your driver account has been suspended by Super Admin due to passenger complaints or safety guidelines.',
-        timestamp: new Date().toISOString(),
+        timestamp: user.suspension_at || '2026-11-01T00:00:00.000Z',
         icon: 'alert-triangle',
         iconBg: 'bg-rose-100 text-rose-800',
         action: { label: 'Contact Support', email: 'routmatesupport@gmail.com' }
@@ -11428,7 +11441,7 @@
         type: 'account',
         title: '🎉 Driver KYC Approved',
         message: 'Your Driving License, Aadhaar, and Vehicle RC have been verified. You can now accept rides and earn 100% fuel split via Direct UPI.',
-        timestamp: user.submitted_at || new Date().toISOString(),
+        timestamp: user.submitted_at || '2026-11-01T00:00:00.000Z',
         icon: 'check-circle-2',
         iconBg: 'bg-emerald-100 text-emerald-800',
         action: { label: 'Go Online', tab: 'drive' }
@@ -11439,7 +11452,7 @@
         type: 'account',
         title: '📄 Driver Documents Under Review',
         message: 'Your KYC submission is in the Super Admin verification queue. Verification typically completes within a few minutes to hours.',
-        timestamp: user.submitted_at || new Date().toISOString(),
+        timestamp: user.submitted_at || '2026-11-01T00:00:00.000Z',
         icon: 'clock',
         iconBg: 'bg-blue-100 text-blue-800',
         action: { label: 'Check Status', tab: 'drive' }
@@ -11450,7 +11463,7 @@
         type: 'account',
         title: '⚠️ KYC Revision Required',
         message: user.rejection_reason || 'One of your uploaded documents could not be verified. Please review and re-upload valid documents.',
-        timestamp: new Date().toISOString(),
+        timestamp: user.submitted_at || '2026-11-01T00:00:00.000Z',
         icon: 'alert-circle',
         iconBg: 'bg-rose-100 text-rose-800',
         action: { label: 'Re-submit KYC', tab: 'drive' }
@@ -11760,7 +11773,6 @@
       const PushNotifications = window.Capacitor?.Plugins?.PushNotifications;
       const RoutemateAuth = window.Capacitor?.Plugins?.RoutemateAuth;
       if (!isNative || !PushNotifications) {
-        updateProfilePushStatusUI();
         return null;
       }
 
@@ -11773,7 +11785,6 @@
             receivePerm = reqRes?.receive;
           }
           window._nativePushPermissionState = receivePerm || 'prompt';
-          updateProfilePushStatusUI();
           return receivePerm;
         })().finally(() => {
           window._pushPermissionCheckPromise = null;
@@ -11811,7 +11822,6 @@
         PushNotifications.addListener('registration', (token) => {
           if (!token?.value) return;
           window._latestFcmToken = token.value;
-          updateProfilePushStatusUI();
           if (state.currentUser?.id && window.db?.notifications?.upsertPushToken) {
             window.db.notifications.upsertPushToken({
               userId: state.currentUser.id,
@@ -11895,7 +11905,6 @@
         });
       }
 
-      updateProfilePushStatusUI();
       return { PushNotifications, RoutemateAuth, handlePendingTapRoute, receivePerm };
     } catch (err) {
       console.warn('[PushNotifications] Setup notice:', err?.message || err);
@@ -11961,54 +11970,6 @@
     return 'unsupported';
   }
 
-  function updateProfilePushStatusUI() {
-    const statusEl = document.getElementById('profilePushStatusText');
-    const btnEl = document.getElementById('btnProfileAllowNotifications');
-    const btnTxt = document.getElementById('btnProfileAllowNotificationsText');
-    if (!statusEl || !btnEl || !btnTxt) return;
-
-    const isNative = Boolean(typeof window !== 'undefined' && window.Capacitor?.isNativePlatform?.() && window.Capacitor?.Plugins?.PushNotifications);
-    btnEl.classList.remove('hidden');
-
-    if (isNative) {
-      const perm = window._nativePushPermissionState || 'prompt';
-      if (perm === 'granted') {
-        statusEl.textContent = window._latestFcmToken ? 'Allowed & registered on this device' : 'Notifications allowed on this device';
-        btnTxt.textContent = 'Manage';
-        btnEl.className = 'px-3 py-1.5 rounded-full bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 text-[11px] font-black transition cursor-pointer flex items-center gap-1 active:scale-95 flex-shrink-0';
-      } else if (perm === 'denied') {
-        statusEl.textContent = 'Notifications blocked — tap Allow to enable in settings';
-        btnTxt.textContent = 'Allow Notifications';
-        btnEl.className = 'px-3 py-1.5 rounded-full bg-blue-600 hover:bg-blue-700 text-white text-[11px] font-black transition cursor-pointer flex items-center gap-1 shadow-sm active:scale-95 flex-shrink-0';
-      } else {
-        statusEl.textContent = 'Enable alerts for ride requests, trips & updates';
-        btnTxt.textContent = 'Allow Notifications';
-        btnEl.className = 'px-3 py-1.5 rounded-full bg-blue-600 hover:bg-blue-700 text-white text-[11px] font-black transition cursor-pointer flex items-center gap-1 shadow-sm active:scale-95 flex-shrink-0';
-      }
-      return;
-    }
-
-    const webPerm = getWebNotificationPermissionState();
-    if (webPerm === 'granted') {
-      statusEl.textContent = 'Notifications enabled';
-      btnTxt.textContent = 'Enabled';
-      btnEl.className = 'px-3 py-1.5 rounded-full bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 text-[11px] font-black transition cursor-pointer flex items-center gap-1 active:scale-95 flex-shrink-0';
-    } else if (webPerm === 'denied') {
-      statusEl.textContent = 'Notifications blocked in browser site settings';
-      btnTxt.textContent = 'Blocked';
-      btnEl.className = 'px-3 py-1.5 rounded-full bg-slate-200 hover:bg-slate-300 text-slate-700 text-[11px] font-black transition cursor-pointer flex items-center gap-1 active:scale-95 flex-shrink-0';
-    } else if (webPerm === 'unsupported') {
-      statusEl.textContent = 'In-app notifications active in your Bell inbox';
-      btnTxt.textContent = 'Open Inbox';
-      btnEl.className = 'px-3 py-1.5 rounded-full bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-200 text-[11px] font-black transition cursor-pointer flex items-center gap-1 active:scale-95 flex-shrink-0';
-    } else {
-      statusEl.textContent = 'Enable alerts for ride requests, trips & updates';
-      btnTxt.textContent = 'Allow Notifications';
-      btnEl.className = 'px-3 py-1.5 rounded-full bg-blue-600 hover:bg-blue-700 text-white text-[11px] font-black transition cursor-pointer flex items-center gap-1 shadow-sm active:scale-95 flex-shrink-0';
-    }
-  }
-  window.updateProfilePushStatusUI = updateProfilePushStatusUI;
-
   window.enablePushNotificationsFromDrawer = async function () {
     try {
       const isNative = Boolean(typeof window !== 'undefined' && window.Capacitor?.isNativePlatform?.() && window.Capacitor?.Plugins?.PushNotifications);
@@ -12019,7 +11980,6 @@
         const currPerm = await PushNotifications.checkPermissions().catch(() => ({ receive: 'prompt' }));
         if (currPerm?.receive === 'granted') {
           window._nativePushPermissionState = 'granted';
-          updateProfilePushStatusUI();
           await PushNotifications.register().catch(() => {});
           if (RoutemateAuth && typeof RoutemateAuth.openNotificationSettings === 'function') {
             await RoutemateAuth.openNotificationSettings().catch(() => {});
@@ -12031,14 +11991,12 @@
 
         const reqRes = await PushNotifications.requestPermissions().catch(() => ({ receive: 'denied' }));
         window._nativePushPermissionState = reqRes?.receive || 'denied';
-        updateProfilePushStatusUI();
         renderNotifications();
         if (reqRes?.receive === 'granted') {
           await PushNotifications.register().catch(() => {});
           showToast('Notifications enabled!', 'success');
           return;
         }
-        // Standard fallback if Android OS blocked repeated runtime dialog after a previous denial
         if (RoutemateAuth && typeof RoutemateAuth.openNotificationSettings === 'function') {
           await RoutemateAuth.openNotificationSettings().catch(() => {});
         } else {
@@ -12047,28 +12005,24 @@
         return;
       }
 
-      // Standard Web / PWA Notification Permission Flow
       if (typeof window === 'undefined' || typeof window.Notification === 'undefined') {
         if (typeof window.openNotificationDrawer === 'function') window.openNotificationDrawer();
         return;
       }
 
       if (window.Notification.permission === 'granted') {
-        updateProfilePushStatusUI();
         renderNotifications();
         showToast('Notifications are enabled.', 'success');
         return;
       }
 
       if (window.Notification.permission === 'denied') {
-        updateProfilePushStatusUI();
         renderNotifications();
         showToast('Notifications are blocked in browser settings. Allow notifications in site settings to turn them on.', 'warning');
         return;
       }
 
       const result = await window.Notification.requestPermission();
-      updateProfilePushStatusUI();
       renderNotifications();
       if (result === 'granted') {
         showToast('Notifications enabled!', 'success');
@@ -12292,19 +12246,27 @@
 
   window.clearAllNotifications = async function () {
     const userId = state.currentUser?.id || 'guest';
+    const clearedAtNow = Date.now();
     state.notifications.items = [];
     state.notifications.activeDetail = null;
 
-    // Save cleared timestamp locally so cleared state persists cleanly across reloads
     try {
-      localStorage.setItem('routemate_notifs_cleared_' + userId, Date.now().toString());
+      localStorage.setItem('routemate_notifs_cleared_' + userId, String(clearedAtNow));
       localStorage.removeItem('routemate_custom_notifs_' + userId);
+      if (state.currentUser) {
+        state.currentUser.notifications_cleared_at = clearedAtNow;
+        if (window.db?.auth?.persistLocalUser) {
+          window.db.auth.persistLocalUser(state.currentUser);
+        } else {
+          localStorage.setItem('routemate_user', JSON.stringify(state.currentUser));
+        }
+      }
     } catch (e) {}
 
     renderNotifications();
     updateNotificationBadge();
 
-    // Securely trigger database delete & profile purge in Supabase
+    // Securely trigger database delete & permanent cleared timestamp in Supabase
     try {
       if (window.db?.notifications?.clearNotifications) {
         await window.db.notifications.clearNotifications(userId);
@@ -12313,7 +12275,7 @@
       console.warn('clearAllNotifications warning:', e);
     }
 
-    showToast('All notifications cleared ✓', 'info');
+    showToast('All notifications cleared permanently ✓', 'info');
   };
 
   window.clearAllReadNotifications = function () {
@@ -12324,7 +12286,12 @@
     if (!notif || !notif.id) return;
     const userId = state.currentUser?.id || 'guest';
     const clearedAtStr = localStorage.getItem('routemate_notifs_cleared_' + userId);
-    const clearedAt = clearedAtStr ? parseInt(clearedAtStr, 10) : 0;
+    const localClearedAt = clearedAtStr ? (parseInt(clearedAtStr, 10) || 0) : 0;
+    const dbClearedAt = Number(state.currentUser?.notifications_cleared_at || state.currentUser?.role?.notifications_cleared_at || 0) || 0;
+    const clearedAt = Math.max(localClearedAt, dbClearedAt);
+    if (clearedAt > localClearedAt) {
+      try { localStorage.setItem('routemate_notifs_cleared_' + userId, String(clearedAt)); } catch (_) {}
+    }
     const itemTime = new Date(notif.timestamp || 0).getTime();
     if (clearedAt > 0 && itemTime <= clearedAt) return;
 

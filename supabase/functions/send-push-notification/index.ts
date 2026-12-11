@@ -31,6 +31,7 @@ serve(async (req: Request) => {
     const actionRoute = body.action_route || body.actionTab || body.actionRoute || null;
     const extraData = (body.data && typeof body.data === "object") ? body.data : {};
     const skipDbInsert = Boolean(body.skip_db_insert);
+    const dedupKey = body.dedup_key ? String(body.dedup_key).trim() : null;
 
     if (!title || !msgBody) {
       return jsonResponse({ success: false, error: "Both title and body are required." }, 400);
@@ -212,6 +213,7 @@ serve(async (req: Request) => {
         data: { ...extraData, event_type: "new_ride_request" },
         recipientRole: "driver",
         insertInDb: !skipDbInsert,
+        dedupKey: dedupKey || (extraData.ride_id ? `ride_req_${extraData.ride_id}` : null),
       });
 
       return jsonResponse({
@@ -282,6 +284,7 @@ serve(async (req: Request) => {
       data: extraData,
       recipientRole: String(body.recipient_role || "all"),
       insertInDb: !skipDbInsert,
+      dedupKey,
     });
 
     return jsonResponse({

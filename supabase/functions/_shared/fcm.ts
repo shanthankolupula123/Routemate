@@ -288,6 +288,7 @@ export interface SendPushInput {
   data?: Record<string, unknown>;
   recipientRole?: string;
   insertInDb?: boolean;
+  dedupKey?: string | null;
 }
 
 export interface SendPushResult {
@@ -295,6 +296,7 @@ export interface SendPushResult {
   pushedCount: number;
   totalTokens: number;
   removedInvalidTokens: number;
+  skippedDuplicates: number;
   fcmConfigured: boolean;
   errors: string[];
 }
@@ -303,13 +305,35 @@ export async function dispatchNotificationsAndPush(
   supabase: SupabaseClient,
   input: SendPushInput
 ): Promise<SendPushResult> {
-  const uniqueUserIds = Array.from(new Set((input.userIds || []).filter((id) => isUuid(id))));
+  let uniqueUserIds = Array.from(new Set((input.userIds || []).filter((id) => isUuid(id))));
   const notifType = String(input.type || "info");
   const actionRoute = input.actionRoute ? String(input.actionRoute) : null;
+  const dedupKey = input.dedupKey ? String(input.dedupKey).trim() : "";
   const payloadData: Record<string, unknown> = {
     ...(input.data || {}),
     ...(actionRoute ? { action_route: actionRoute, actionTab: actionRoute } : {}),
+    ...(dedupKey ? { dedup_key: dedupKey } : {}),
   };
+
+  let skippedDuplicates = 0;
+  if (dedupKey && uniqueUserIds.length > 0) {
+    try {
+      const { data: existingDups } = await supabase
+        .from("notifications")
+        .select("user_id")
+        .in("user_id", uniqueUserIds.slice(0, 200))
+        .contains("data", { dedup_key: dedupKey });
+
+      if (Array.isArray(existingDups) && existingDups.length > 0) {
+        const dupUsers = new Set(existingDups.map((d) => String(d.user_id || "")));
+        const filtered = uniqueUserIds.filter((uid) => !dupUsers.has(uid));
+        skippedDuplicates = uniqueUserIds.length - filtered.length;
+        uniqueUserIds = filtered;
+      }
+    } catch (dupErr) {
+      console.warn("[dispatchNotificationsAndPush] Dedup check notice:", dupErr);
+    }
+  }
 
   let insertedCount = 0;
   const firstNotifIdByUser = new Map<string, string>();
@@ -352,6 +376,7 @@ export async function dispatchNotificationsAndPush(
       pushedCount: 0,
       totalTokens: 0,
       removedInvalidTokens: 0,
+      skippedDuplicates,
       fcmConfigured: Boolean(Deno.env.get("FIREBASE_PROJECT_ID")),
       errors: [],
     };
@@ -385,6 +410,7 @@ export async function dispatchNotificationsAndPush(
       pushedCount: 0,
       totalTokens: tokenRows.length,
       removedInvalidTokens: 0,
+      skippedDuplicates,
       fcmConfigured: Boolean(projectId && accessToken),
       errors: [],
     };
@@ -419,9 +445,12 @@ export async function dispatchNotificationsAndPush(
             }),
             android: {
               priority: "HIGH",
+              ttl: "3600s",
+              direct_boot_ok: true,
               notification: {
-                channel_id: notifType === "ride_request" ? "routemate_ride_alerts" : "routemate_high_priority",
+                channel_id: (notifType === "ride_request" || notifType === "ride_match") ? "routemate_ride_alerts" : "routemate_high_priority",
                 sound: "default",
+                tag: dedupKey || `${notifType}_${notifId || row.user_id}`,
                 click_action: "FLUTTER_NOTIFICATION_CLICK",
               },
             },
@@ -474,6 +503,7 @@ export async function dispatchNotificationsAndPush(
     pushedCount,
     totalTokens: tokenRows.length,
     removedInvalidTokens,
+    skippedDuplicates,
     fcmConfigured: true,
     errors: errors.slice(0, 10),
   };
