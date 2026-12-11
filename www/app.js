@@ -12638,6 +12638,9 @@
     }
 
     initGoogleIdentityServices();
+    if (typeof checkAndShowAppUpdatePrompt === 'function') {
+      checkAndShowAppUpdatePrompt().catch(() => {});
+    }
     if (window.Capacitor?.isNativePlatform?.() && typeof ensureNativePushReadyAndRegistered === 'function') {
       ensureNativePushReadyAndRegistered(true).catch(() => {});
     }
@@ -12669,5 +12672,75 @@
 
     console.log('✨ [ROUTEMATE] Commuter & Driver Maps Live with Real-time Profile & UPI Synchronization.');
   });
+
+  const LATEST_ANDROID_VERSION_CODE = 7;
+  const PLAY_STORE_WEB_URL = 'https://play.google.com/store/apps/details?id=com.routemate.app';
+
+  function dismissAppUpdateModal() {
+    try {
+      sessionStorage.setItem('routemate_update_dismissed', '1');
+    } catch (_) {}
+    document.getElementById('appUpdateModal')?.classList.add('hidden');
+  }
+
+  async function openPlayStoreUpdate() {
+    const authPlugin = window.Capacitor?.Plugins?.RoutemateAuth;
+    try {
+      if (authPlugin && typeof authPlugin.openPlayStore === 'function') {
+        await authPlugin.openPlayStore();
+        return;
+      }
+      if (authPlugin && typeof authPlugin.openCustomTab === 'function') {
+        await authPlugin.openCustomTab({ url: PLAY_STORE_WEB_URL });
+        return;
+      }
+    } catch (err) {
+      console.warn('Play Store launch fallback:', err);
+    }
+    try {
+      window.open(PLAY_STORE_WEB_URL, '_blank', 'noopener');
+    } catch (_) {
+      window.location.href = PLAY_STORE_WEB_URL;
+    }
+  }
+
+  async function checkAndShowAppUpdatePrompt() {
+    try {
+      if (!window.Capacitor?.isNativePlatform?.()) return;
+      if (typeof window.Capacitor.getPlatform === 'function' && window.Capacitor.getPlatform() !== 'android') return;
+      if (sessionStorage.getItem('routemate_update_dismissed') === '1') return;
+
+      const modal = document.getElementById('appUpdateModal');
+      if (!modal) return;
+
+      const authPlugin = window.Capacitor?.Plugins?.RoutemateAuth;
+      let shouldPrompt = false;
+
+      if (authPlugin && typeof authPlugin.getAppVersion === 'function') {
+        const info = await authPlugin.getAppVersion();
+        const versionCode = Number(info?.versionCode || 0);
+        const versionName = String(info?.versionName || '').trim();
+        if (versionCode > 0 && versionCode < LATEST_ANDROID_VERSION_CODE) {
+          shouldPrompt = true;
+        } else if (versionName === '1.0.2') {
+          shouldPrompt = true;
+        }
+      } else {
+        // Older Play Store builds (including 1.0.2 / versionCode <= 3) lack getAppVersion()
+        shouldPrompt = true;
+      }
+
+      if (shouldPrompt) {
+        modal.classList.remove('hidden');
+      } else {
+        modal.classList.add('hidden');
+      }
+    } catch (err) {
+      console.warn('Update check skipped:', err);
+    }
+  }
+
+  window.openPlayStoreUpdate = openPlayStoreUpdate;
+  window.dismissAppUpdateModal = dismissAppUpdateModal;
 
 })();

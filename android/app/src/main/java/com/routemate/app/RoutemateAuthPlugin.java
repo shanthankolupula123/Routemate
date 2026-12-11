@@ -121,6 +121,49 @@ public class RoutemateAuthPlugin extends Plugin {
     }
 
     @PluginMethod
+    public void getAppVersion(PluginCall call) {
+        JSObject ret = new JSObject();
+        try {
+            Context ctx = getContext();
+            PackageInfo pi = ctx.getPackageManager().getPackageInfo(ctx.getPackageName(), 0);
+            long versionCode = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
+                ? pi.getLongVersionCode()
+                : pi.versionCode;
+            ret.put("packageName", ctx.getPackageName());
+            ret.put("versionName", pi.versionName != null ? pi.versionName : "");
+            ret.put("versionCode", versionCode);
+        } catch (Exception e) {
+            ret.put("packageName", getContext().getPackageName());
+            ret.put("versionName", "");
+            ret.put("versionCode", 0);
+        }
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void openPlayStore(PluginCall call) {
+        Context ctx = getContext();
+        String pkg = ctx.getPackageName();
+        try {
+            Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse("market://details?id=" + pkg));
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            ctx.startActivity(intent);
+        } catch (android.content.ActivityNotFoundException e) {
+            try {
+                Intent fallback = new Intent(
+                    Intent.ACTION_VIEW,
+                    Uri.parse("https://play.google.com/store/apps/details?id=" + pkg)
+                );
+                fallback.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                ctx.startActivity(fallback);
+            } catch (Exception ignored) {
+            }
+        } catch (Exception ignored) {
+        }
+        call.resolve();
+    }
+
+    @PluginMethod
     public void consumePendingAuthCallback(PluginCall call) {
         String url = pendingCallbackUrl;
         pendingCallbackUrl = null;

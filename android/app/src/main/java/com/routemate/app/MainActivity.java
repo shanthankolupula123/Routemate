@@ -173,6 +173,26 @@ public class MainActivity extends BridgeActivity {
             return true;
         }
 
+        if ("market".equals(scheme)) {
+            try {
+                Intent intent = new Intent(Intent.ACTION_VIEW, uri);
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                startActivity(intent);
+            } catch (ActivityNotFoundException e) {
+                try {
+                    Intent fallback = new Intent(
+                        Intent.ACTION_VIEW,
+                        Uri.parse("https://play.google.com/store/apps/details?id=com.routemate.app")
+                    );
+                    fallback.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    startActivity(fallback);
+                } catch (Exception ignored) {
+                }
+            } catch (Exception ignored) {
+            }
+            return true;
+        }
+
         return false;
     }
 
