@@ -10,6 +10,8 @@ import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.webkit.CookieManager;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebSettings;
@@ -32,6 +34,7 @@ public class MainActivity extends BridgeActivity {
             "upi", "tez", "phonepe", "paytmmp", "paytm", "gpay",
             "bhim", "credpay", "amazonpay", "mobikwik", "freecharge"
     ));
+    private boolean hasPromptedNotifThisLaunch = false;
 
     @Override
     public void onCreate(Bundle savedInstanceState) {
@@ -40,9 +43,17 @@ public class MainActivity extends BridgeActivity {
         configurePersistentWebStorage();
         configureUpiWebViewClient();
         ensureNotificationChannels();
-        requestNotificationPermissionIfNeeded();
         handleAuthIntent(getIntent());
         handlePushIntent(getIntent());
+    }
+
+    @Override
+    public void onResume() {
+        super.onResume();
+        if (!hasPromptedNotifThisLaunch) {
+            hasPromptedNotifThisLaunch = true;
+            new Handler(Looper.getMainLooper()).postDelayed(this::requestNotificationPermissionIfNeeded, 1200);
+        }
     }
 
     @Override

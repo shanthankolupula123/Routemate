@@ -1382,6 +1382,11 @@
       renderProfileVehicles();
     }
 
+    // Update Push Notifications status card in Profile
+    if (typeof updateProfilePushStatusUI === 'function') {
+      updateProfilePushStatusUI();
+    }
+
     // Populate Driver UPI ID display across profile and drive dashboard
     if (typeof renderAllUpiDisplays === 'function') {
       renderAllUpiDisplays();
@@ -11751,17 +11756,38 @@
 
   async function ensureNativePushReadyAndRegistered(shouldRequestPermission = true) {
     try {
-      if (typeof window === 'undefined' || !window.Capacitor?.isNativePlatform?.()) return null;
+      const isNative = Boolean(typeof window !== 'undefined' && window.Capacitor?.isNativePlatform?.());
       const PushNotifications = window.Capacitor?.Plugins?.PushNotifications;
       const RoutemateAuth = window.Capacitor?.Plugins?.RoutemateAuth;
-      if (!PushNotifications) return null;
+      if (!isNative || !PushNotifications) {
+        updateProfilePushStatusUI();
+        return null;
+      }
 
-      // Guard: skip FCM registration gracefully if google-services.json is not bundled
+      if (!window._pushPermissionCheckPromise) {
+        window._pushPermissionCheckPromise = (async () => {
+          const permStatus = await PushNotifications.checkPermissions().catch(() => ({ receive: 'prompt' }));
+          let receivePerm = permStatus?.receive;
+          if (receivePerm !== 'granted' && shouldRequestPermission) {
+            const reqRes = await PushNotifications.requestPermissions().catch(() => ({ receive: 'denied' }));
+            receivePerm = reqRes?.receive;
+          }
+          window._nativePushPermissionState = receivePerm || 'prompt';
+          updateProfilePushStatusUI();
+          return receivePerm;
+        })().finally(() => {
+          window._pushPermissionCheckPromise = null;
+        });
+      }
+
+      const receivePerm = await window._pushPermissionCheckPromise;
+
+      // Guard: skip FCM token register gracefully if google-services.json is not bundled
       if (RoutemateAuth && typeof RoutemateAuth.isFirebaseConfigured === 'function') {
         const cfgRes = await RoutemateAuth.isFirebaseConfigured().catch(() => ({ configured: true }));
         if (cfgRes && cfgRes.configured === false) {
           console.info('[PushNotifications] Firebase google-services.json not active in this build; skipping FCM register safely.');
-          return null;
+          return { PushNotifications, RoutemateAuth, handlePendingTapRoute: () => {}, receivePerm };
         }
       }
 
@@ -11785,6 +11811,7 @@
         PushNotifications.addListener('registration', (token) => {
           if (!token?.value) return;
           window._latestFcmToken = token.value;
+          updateProfilePushStatusUI();
           if (state.currentUser?.id && window.db?.notifications?.upsertPushToken) {
             window.db.notifications.upsertPushToken({
               userId: state.currentUser.id,
@@ -11862,29 +11889,13 @@
         }).catch(() => {});
       }
 
-      if (!window._pushPermissionCheckPromise) {
-        window._pushPermissionCheckPromise = (async () => {
-          const permStatus = await PushNotifications.checkPermissions().catch(() => ({ receive: 'prompt' }));
-          let receivePerm = permStatus?.receive;
-          if (receivePerm !== 'granted' && shouldRequestPermission) {
-            const reqRes = await PushNotifications.requestPermissions().catch(() => ({ receive: 'denied' }));
-            receivePerm = reqRes?.receive;
-          }
-          window._nativePushPermissionState = receivePerm || 'prompt';
-          return receivePerm;
-        })().finally(() => {
-          window._pushPermissionCheckPromise = null;
-        });
-      }
-
-      const receivePerm = await window._pushPermissionCheckPromise;
-
       if (receivePerm === 'granted') {
         await PushNotifications.register().catch((e) => {
           console.warn('[PushNotifications] register skipped:', e?.message || e);
         });
       }
 
+      updateProfilePushStatusUI();
       return { PushNotifications, RoutemateAuth, handlePendingTapRoute, receivePerm };
     } catch (err) {
       console.warn('[PushNotifications] Setup notice:', err?.message || err);
@@ -11941,14 +11952,54 @@
     }
   }
 
+  function updateProfilePushStatusUI() {
+    const statusEl = document.getElementById('profilePushStatusText');
+    const btnEl = document.getElementById('btnProfileAllowNotifications');
+    const btnTxt = document.getElementById('btnProfileAllowNotificationsText');
+    if (!statusEl || !btnEl || !btnTxt) return;
+
+    const isNative = Boolean(typeof window !== 'undefined' && window.Capacitor?.isNativePlatform?.());
+    if (!isNative) {
+      statusEl.textContent = 'Web browser mode — open Android app for push alerts';
+      btnEl.classList.add('hidden');
+      return;
+    }
+
+    btnEl.classList.remove('hidden');
+    const perm = window._nativePushPermissionState || 'prompt';
+    if (perm === 'granted') {
+      statusEl.textContent = window._latestFcmToken ? 'Allowed & registered on this device ✅' : 'Allowed on this device ✅';
+      btnTxt.textContent = 'Manage';
+      btnEl.className = 'px-3 py-1.5 rounded-full bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 text-[11px] font-black transition cursor-pointer flex items-center gap-1 active:scale-95 flex-shrink-0';
+    } else {
+      statusEl.textContent = 'Notifications are off — tap Allow to enable alerts';
+      btnTxt.textContent = 'Allow Notifications';
+      btnEl.className = 'px-3 py-1.5 rounded-full bg-blue-600 hover:bg-blue-700 text-white text-[11px] font-black transition cursor-pointer flex items-center gap-1 shadow-sm active:scale-95 flex-shrink-0';
+    }
+  }
+  window.updateProfilePushStatusUI = updateProfilePushStatusUI;
+
   window.enablePushNotificationsFromDrawer = async function () {
     try {
       const PushNotifications = window.Capacitor?.Plugins?.PushNotifications;
       const RoutemateAuth = window.Capacitor?.Plugins?.RoutemateAuth;
-      if (!PushNotifications) return;
+      if (!PushNotifications) {
+        showToast('Open the Routemate Android app to manage device push notifications.', 'info');
+        return;
+      }
+
+      const currPerm = await PushNotifications.checkPermissions().catch(() => ({ receive: 'prompt' }));
+      if (currPerm?.receive === 'granted') {
+        await PushNotifications.register().catch(() => {});
+        if (RoutemateAuth && typeof RoutemateAuth.openNotificationSettings === 'function') {
+          await RoutemateAuth.openNotificationSettings().catch(() => {});
+        }
+        return;
+      }
 
       const reqRes = await PushNotifications.requestPermissions().catch(() => ({ receive: 'denied' }));
       window._nativePushPermissionState = reqRes?.receive || 'denied';
+      updateProfilePushStatusUI();
       if (reqRes?.receive === 'granted') {
         await PushNotifications.register().catch(() => {});
         showToast('Push notifications enabled!', 'success');
