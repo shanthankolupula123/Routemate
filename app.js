@@ -11862,12 +11862,22 @@
         }).catch(() => {});
       }
 
-      const permStatus = await PushNotifications.checkPermissions().catch(() => ({ receive: 'prompt' }));
-      let receivePerm = permStatus?.receive;
-      if (receivePerm !== 'granted' && shouldRequestPermission) {
-        const reqRes = await PushNotifications.requestPermissions().catch(() => ({ receive: 'denied' }));
-        receivePerm = reqRes?.receive;
+      if (!window._pushPermissionCheckPromise) {
+        window._pushPermissionCheckPromise = (async () => {
+          const permStatus = await PushNotifications.checkPermissions().catch(() => ({ receive: 'prompt' }));
+          let receivePerm = permStatus?.receive;
+          if (receivePerm !== 'granted' && shouldRequestPermission) {
+            const reqRes = await PushNotifications.requestPermissions().catch(() => ({ receive: 'denied' }));
+            receivePerm = reqRes?.receive;
+          }
+          window._nativePushPermissionState = receivePerm || 'prompt';
+          return receivePerm;
+        })().finally(() => {
+          window._pushPermissionCheckPromise = null;
+        });
       }
+
+      const receivePerm = await window._pushPermissionCheckPromise;
 
       if (receivePerm === 'granted') {
         await PushNotifications.register().catch((e) => {
@@ -11875,7 +11885,7 @@
         });
       }
 
-      return { PushNotifications, RoutemateAuth, handlePendingTapRoute };
+      return { PushNotifications, RoutemateAuth, handlePendingTapRoute, receivePerm };
     } catch (err) {
       console.warn('[PushNotifications] Setup notice:', err?.message || err);
       return null;
@@ -11931,9 +11941,40 @@
     }
   }
 
+  window.enablePushNotificationsFromDrawer = async function () {
+    try {
+      const PushNotifications = window.Capacitor?.Plugins?.PushNotifications;
+      const RoutemateAuth = window.Capacitor?.Plugins?.RoutemateAuth;
+      if (!PushNotifications) return;
+
+      const reqRes = await PushNotifications.requestPermissions().catch(() => ({ receive: 'denied' }));
+      window._nativePushPermissionState = reqRes?.receive || 'denied';
+      if (reqRes?.receive === 'granted') {
+        await PushNotifications.register().catch(() => {});
+        showToast('Push notifications enabled!', 'success');
+        renderNotifications();
+        return;
+      }
+      // If Android OS suppressed repeated prompt after previous denial, open app notification settings directly
+      if (RoutemateAuth && typeof RoutemateAuth.openNotificationSettings === 'function') {
+        showToast('Opening Android Notification Settings...', 'info');
+        await RoutemateAuth.openNotificationSettings().catch(() => {});
+      }
+    } catch (_) {}
+  };
+
   window.openNotificationDrawer = function () {
     const modal = document.getElementById('notificationDrawerModal');
     if (!modal) return;
+    if (window.Capacitor?.isNativePlatform?.() && window.Capacitor?.Plugins?.PushNotifications) {
+      window.Capacitor.Plugins.PushNotifications.checkPermissions().then((perm) => {
+        window._nativePushPermissionState = perm?.receive || 'prompt';
+        if (perm?.receive === 'granted') {
+          window.Capacitor.Plugins.PushNotifications.register().catch(() => {});
+        }
+        renderNotifications();
+      }).catch(() => {});
+    }
     renderNotifications();
     modal.classList.remove('hidden');
     if (window.lucide) lucide.createIcons();
@@ -11981,8 +12022,26 @@
       list = list.filter(n => ['wallet', 'trip', 'ride_request', 'ride_accepted', 'ride_started', 'ride_completed'].includes(n.type));
     }
 
+    const needsNativePushPrompt = Boolean(
+      typeof window !== 'undefined' &&
+      window.Capacitor?.isNativePlatform?.() &&
+      window._nativePushPermissionState &&
+      window._nativePushPermissionState !== 'granted'
+    );
+    const pushBannerHtml = needsNativePushPrompt ? `
+      <div class="p-3 rounded-2xl bg-amber-50 border border-amber-200 flex items-center justify-between gap-2 mb-2">
+        <div class="min-w-0">
+          <p class="text-[11px] font-black text-amber-900">Push Alerts Disabled</p>
+          <p class="text-[10px] text-amber-700 leading-snug">Allow notifications to receive instant ride requests & KYC alerts.</p>
+        </div>
+        <button type="button" onclick="enablePushNotificationsFromDrawer()" class="px-3 py-1.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-[10px] font-black whitespace-nowrap cursor-pointer active:scale-95">
+          Allow
+        </button>
+      </div>
+    ` : '';
+
     if (list.length === 0) {
-      container.innerHTML = `
+      container.innerHTML = pushBannerHtml + `
         <div class="py-10 text-center text-slate-400 space-y-2">
           <div class="w-12 h-12 mx-auto rounded-2xl bg-slate-100 flex items-center justify-center text-slate-300">
             <i data-lucide="bell-off" class="w-6 h-6"></i>
@@ -11997,7 +12056,7 @@
       return;
     }
 
-    container.innerHTML = list.map(n => {
+    container.innerHTML = pushBannerHtml + list.map(n => {
       const timeStr = formatRelativeTime(n.timestamp);
       const isUnread = !n.read;
       const borderClass = isUnread ? 'border-l-4 border-l-blue-600 bg-blue-50/20' : 'border-slate-100 bg-white';

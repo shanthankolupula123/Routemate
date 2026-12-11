@@ -40,6 +40,7 @@ public class MainActivity extends BridgeActivity {
         configurePersistentWebStorage();
         configureUpiWebViewClient();
         ensureNotificationChannels();
+        requestNotificationPermissionIfNeeded();
         handleAuthIntent(getIntent());
         handlePushIntent(getIntent());
     }
@@ -162,6 +163,17 @@ public class MainActivity extends BridgeActivity {
         }
 
         return false;
+    }
+
+    private void requestNotificationPermissionIfNeeded() {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                    ActivityCompat.requestPermissions(this, new String[]{Manifest.permission.POST_NOTIFICATIONS}, 2104);
+                }
+            }
+        } catch (Exception ignored) {
+        }
     }
 
     private void ensureNotificationChannels() {
