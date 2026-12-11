@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "461935758275",
+    "project_id": "routemate-566eb",
+    "storage_bucket": "routemate-566eb.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:461935758275:android:14c3de7a750986ac978b76",
+        "android_client_info": {
+          "package_name": "com.routemate.app"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyCWKXpiGEB1GH6fQOHb3-cJgJdP2lVVyU8"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
